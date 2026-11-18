@@ -1,3 +1,5 @@
+#include "storage/MmapManager.h"
+#include "storage/MmapResourceUsage.h"
 #include "segcore/storagev1translator/SealedIndexTranslator.h"
 
 #include <filesystem>
@@ -11,6 +13,7 @@
 #include "fmt/core.h"
 #include "glog/logging.h"
 #include "index/Index.h"
+#include "index/MinHashIndexUtils.h"
 #include "index/IndexFactory.h"
 #include "segcore/storagev2translator/StorageV2Config.h"
 #include "index/Meta.h"
@@ -23,6 +26,17 @@
 #include "segcore/memory_planner.h"
 
 namespace milvus::segcore::storagev1translator {
+
+namespace {
+bool
+SupportsMmap(const index::CreateIndexInfo& info) {
+    if (IsVectorDataType(info.field_type)) {
+        return knowhere::IndexFactory::Instance().FeatureCheck(
+            info.index_type, knowhere::feature::MMAP);
+    }
+    return index::IsScalarIndexMmapSupported(info.index_type);
+}
+}  // namespace
 
 SealedIndexTranslator::SealedIndexTranslator(
     milvus::index::CreateIndexInfo index_info,
@@ -37,24 +51,26 @@ SealedIndexTranslator::SealedIndexTranslator(
       index_key_(fmt::format("seg_{}_si_{}",
                              load_index_info->segment_id,
                              load_index_info->field_id)),
-      index_load_info_({load_index_info->enable_mmap,
-                        load_index_info->mmap_dir_path,
-                        load_index_info->field_type,
-                        load_index_info->element_type,
-                        load_index_info->index_params,
-                        load_index_info->index_size,
-                        load_index_info->index_engine_version,
-                        std::to_string(load_index_info->index_id),
-                        std::to_string(load_index_info->segment_id),
-                        std::to_string(load_index_info->field_id),
-                        load_index_info->num_rows,
-                        load_index_info->dim,
-                        load_index_info->index_files,
-                        load_index_info->warmup_policy,
-                        load_index_info->load_resource_request}),
+      index_load_info_(
+          {load_index_info->enable_mmap && SupportsMmap(index_info_),
+           load_index_info->mmap_dir_path,
+           load_index_info->field_type,
+           load_index_info->element_type,
+           load_index_info->index_params,
+           load_index_info->index_size,
+           load_index_info->index_engine_version,
+           std::to_string(load_index_info->index_id),
+           std::to_string(load_index_info->segment_id),
+           std::to_string(load_index_info->field_id),
+           load_index_info->num_rows,
+           load_index_info->dim,
+           load_index_info->index_files,
+           load_index_info->warmup_policy,
+           load_index_info->load_resource_request}),
       meta_(
-          load_index_info->enable_mmap
-              ? milvus::cachinglayer::StorageType::DISK
+          (index_load_info_.enable_mmap ||
+           (storage::UsesDaxMmap() && index::MinHashUsesMmap(config_)))
+              ? milvus::storage::MmapStorageType()
               : milvus::cachinglayer::StorageType::MEMORY,
           milvus::cachinglayer::CellIdMappingMode::ALWAYS_ZERO,
           milvus::segcore::getCellDataType(
@@ -80,6 +96,8 @@ SealedIndexTranslator::SealedIndexTranslator(
                 index_info_.index_type, knowhere::feature::LAZY_LOAD)),
           std::nullopt,
           milvus::segcore::MetricAttributionFromShard(load_index_info->shard)) {
+    meta_.publication_gate =
+        storage::MmapManager::GetInstance().GetPublicationGate();
     // As with manifest readers, cached reloads use the mode whose resources
     // were reserved. New translators observe the current rollout switch.
     const bool use_async_load = file_manager_context_.use_async_load.value_or(
@@ -130,18 +148,23 @@ std::pair<milvus::cachinglayer::ResourceUsage,
           milvus::cachinglayer::ResourceUsage>
 SealedIndexTranslator::estimated_byte_size_of_cell(
     milvus::cachinglayer::cid_t cid) const {
-    // this is an estimation, error could be up to 20%.
-    // Preserve the historical 2x disk safety margin for temporary file growth
-    // during writes. final_disk_cost is already counted as loaded resource, so
-    // the file overhead is the remainder of 2 * max_disk_cost.
-    return {milvus::cachinglayer::ResourceUsage(
-                load_resource_request_.final_memory_cost,
-                load_resource_request_.final_disk_cost),
-            milvus::cachinglayer::ResourceUsage(
-                load_resource_request_.max_memory_cost -
-                    load_resource_request_.final_memory_cost,
-                load_resource_request_.max_disk_cost * 2 -
-                    load_resource_request_.final_disk_cost)};
+    const auto usage = EstimateResourceUsage();
+    return {usage.resident, usage.overhead};
+}
+
+index::IndexLoadResourceUsage
+SealedIndexTranslator::EstimateResourceUsage() const {
+    const auto id_map_bytes =
+        IsVectorDataType(index_info_.field_type) &&
+                knowhere::UseDiskLoad(index_info_.index_type,
+                                      index_info_.index_engine_version)
+            ? index::IdMapMmapDiskCost(config_, index_load_info_.num_rows)
+            : 0;
+    return index::ClassifyIndexLoadResource(
+        load_resource_request_,
+        storage::UsesDaxMmap(),
+        index_load_info_.enable_mmap || index::MinHashUsesMmap(config_),
+        id_map_bytes);
 }
 
 const std::string&
@@ -158,9 +181,8 @@ SealedIndexTranslator::get_cells(milvus::OpContext* ctx,
     std::unique_ptr<milvus::index::IndexBase> index =
         milvus::index::IndexFactory::GetInstance().CreateIndex(
             index_info_, file_manager_context_);
-    index->SetCellSize(milvus::cachinglayer::ResourceUsage(
-        load_resource_request_.final_memory_cost,
-        load_resource_request_.final_disk_cost));
+    const auto usage = EstimateResourceUsage();
+    index->SetLoadResourceUsage(usage.resident, usage.file_bytes_if_retained);
     if (index_load_info_.enable_mmap && index->IsMmapSupported()) {
         AssertInfo(!index_load_info_.mmap_dir_path.empty(),
                    "mmap directory path is empty");
@@ -201,6 +223,7 @@ SealedIndexTranslator::get_cells(milvus::OpContext* ctx,
     std::vector<std::pair<cid_t, std::unique_ptr<milvus::index::IndexBase>>>
         result;
     result.emplace_back(std::make_pair(0, std::move(index)));
+    storage::MmapManager::GetInstance().CheckHealthy();
     return result;
 }
 

@@ -9,7 +9,9 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#include "storage/MmapResourceUsage.h"
 #include "segcore/storagev1translator/DefaultValueChunkTranslator.h"
+#include "storage/MmapManager.h"
 
 #include <assert.h>
 #include <algorithm>
@@ -52,7 +54,7 @@ DefaultValueChunkTranslator::DefaultValueChunkTranslator(
       writeback_mode_(writeback_mode),
       mmap_dir_path_(field_data_info.mmap_dir_path),
       field_meta_(field_meta),
-      meta_(use_mmap ? milvus::cachinglayer::StorageType::DISK
+      meta_(use_mmap ? milvus::storage::MmapStorageType()
                      : milvus::cachinglayer::StorageType::MEMORY,
             // For default-value fields, one logical chunk per caching cell.
             // Cell IDs are identical to chunk IDs.
@@ -67,10 +69,15 @@ DefaultValueChunkTranslator::DefaultValueChunkTranslator(
                 /* in_load_list, set to false to reduce memory usage */ false),
             /* support_eviction */ false,
             field_data_info.shard) {
+    meta_.publication_gate =
+        storage::MmapManager::GetInstance().GetPublicationGate();
+    AssertInfo(total_rows_ >= 0,
+               "default-value row count must not be negative");
     // Split rows into ~64KB cells according to value_size().
     // Fallback to single-cell if value_size() is not well-defined.
     auto vsize = this->value_size();
-    int64_t rows_per_cell = total_rows_;
+    // Nullable vectors have value_size() == 0.
+    int64_t rows_per_cell = std::max<int64_t>(1, total_rows_);
     if (vsize > 0) {
         rows_per_cell = std::max<int64_t>(
             1, kTargetCellBytes / static_cast<int64_t>(vsize));
@@ -224,7 +231,7 @@ DefaultValueChunkTranslator::estimated_byte_size_of_cell(
     auto rows = rows_end - rows_begin;
     auto cell_bytes = value_size * rows;
     if (use_mmap_) {
-        return {{0, cell_bytes}, {0, 0}};
+        return {milvus::storage::MmapPayloadUsage(cell_bytes), {0, 0}};
     } else {
         return {{cell_bytes, 0}, {0, 0}};
     }
@@ -290,7 +297,18 @@ DefaultValueChunkTranslator::build_buffer_for_rows(
     }
     array_vec.emplace_back(finish_result.ValueUnsafe());
 
-    if (!use_mmap_ || mmap_dir_path_.empty()) {
+    auto dax_allocator =
+        use_mmap_ ? storage::MmapManager::GetInstance().GetDaxAllocator()
+                  : nullptr;
+    if (dax_allocator) {
+        return milvus::create_chunk_buffer(field_meta_,
+                                           array_vec,
+                                           false,
+                                           "",
+                                           proto::common::LoadPriority::HIGH,
+                                           writeback_mode_,
+                                           dax_allocator);
+    } else if (!use_mmap_ || mmap_dir_path_.empty()) {
         return milvus::create_chunk_buffer(
             field_meta_, array_vec, mmap_populate_);
     } else {
@@ -348,6 +366,7 @@ DefaultValueChunkTranslator::get_cells(
         res.emplace_back(cid, std::move(chunk));
     }
 
+    storage::MmapManager::GetInstance().CheckHealthy();
     return res;
 }
 

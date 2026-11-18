@@ -60,12 +60,21 @@ BsonInvertedIndex::~BsonInvertedIndex() {
     if (wrapper_) {
         wrapper_->free();
     }
-    auto local_chunk_manager =
-        milvus::storage::LocalChunkManagerSingleton::GetInstance()
-            .GetChunkManager();
-    auto prefix = path_;
-    LOG_INFO("bson inverted index remove path:{}", path_);
-    local_chunk_manager->RemoveDir(prefix);
+    if (!dax_load_) {
+        try {
+            auto local_chunk_manager =
+                storage::LocalChunkManagerSingleton::GetInstance()
+                    .GetChunkManager();
+            LOG_INFO("bson inverted index remove path:{}", path_);
+            local_chunk_manager->RemoveDir(path_);
+        } catch (const std::exception& error) {
+            LOG_WARN("failed to remove bson inverted index path:{}: {}",
+                     path_,
+                     error.what());
+        } catch (...) {
+            LOG_WARN("failed to remove bson inverted index path:{}", path_);
+        }
+    }
 }
 
 void
@@ -133,14 +142,25 @@ BsonInvertedIndex::LoadIndex(const std::vector<std::string>& index_files,
                              bool load_in_mmap) {
     if (is_load_) {
         // index_files are absolute remote paths (basePath already prepended by caller)
-        disk_file_manager_->CacheJsonStatsSharedIndexToDisk(index_files,
-                                                            priority);
-        if (!(tantivy_index_exist(path_.c_str()))) {
-            ThrowInfo(
-                ErrorCode::DataFormatBroken, "index dir not exist: {}", path_);
+        auto storage = std::make_shared<storage::IndexMmapStorage>();
+        dax_load_ = load_in_mmap && storage->IsDax();
+        if (dax_load_) {
+            disk_file_manager_->CacheIndexToDax(
+                index_files, path_, priority, storage);
+        } else {
+            disk_file_manager_->CacheJsonStatsSharedIndexToDisk(index_files,
+                                                                priority);
+            if (!(tantivy_index_exist(path_.c_str()))) {
+                ThrowInfo(ErrorCode::DataFormatBroken,
+                          "index dir not exist: {}",
+                          path_);
+            }
         }
         wrapper_ = std::make_shared<TantivyIndexWrapper>(
-            path_.c_str(), load_in_mmap, milvus::index::SetBitsetUnused);
+            path_.c_str(),
+            load_in_mmap,
+            milvus::index::SetBitsetUnused,
+            storage);
         if (!load_in_mmap) {
             // the index is loaded in ram, so we can remove files in advance
             disk_file_manager_->RemoveJsonStatsSharedIndexFiles();

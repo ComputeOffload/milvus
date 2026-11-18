@@ -784,12 +784,14 @@ make_chunk(const FieldMeta& field_meta,
 }
 
 ChunkBuffer
-create_chunk_buffer(const FieldMeta& field_meta,
-                    const arrow::ArrayVector& array_vec,
-                    bool mmap_populate,
-                    const std::string& file_path,
-                    proto::common::LoadPriority load_priority,
-                    MmapChunkWritebackMode writeback_mode) {
+create_chunk_buffer(
+    const FieldMeta& field_meta,
+    const arrow::ArrayVector& array_vec,
+    bool mmap_populate,
+    const std::string& file_path,
+    proto::common::LoadPriority load_priority,
+    MmapChunkWritebackMode writeback_mode,
+    const std::shared_ptr<storage::DaxRegionManager>& dax_allocator) {
     auto cw = create_chunk_writer(field_meta);
     auto [size, row_nums] = cw->calculate_size(array_vec);
     size_t aligned_size = (size + ChunkTarget::ALIGNED_SIZE - 1) &
@@ -797,7 +799,12 @@ create_chunk_buffer(const FieldMeta& field_meta,
     std::shared_ptr<ChunkTarget> target;
     std::shared_ptr<MemChunkTarget> mem_target;
     std::shared_ptr<MmapChunkTarget> mmap_target;
-    if (file_path.empty()) {
+    std::shared_ptr<DaxChunkTarget> dax_target;
+    if (dax_allocator) {
+        dax_target =
+            std::make_shared<DaxChunkTarget>(*dax_allocator, aligned_size);
+        target = dax_target;
+    } else if (file_path.empty()) {
         mem_target =
             std::make_shared<MemChunkTarget>(aligned_size, mmap_populate);
         target = mem_target;
@@ -811,9 +818,15 @@ create_chunk_buffer(const FieldMeta& field_meta,
     // The writer is one-shot. Release its scratch buffers before a
     // file-backed target populates the resulting mmap in release().
     cw.reset();
+    if (dax_allocator) {
+        dax_allocator->CheckHealthy();
+    }
     auto data = target->release();
     std::shared_ptr<ChunkMmapGuard> chunk_mmap_guard = nullptr;
-    if (!file_path.empty()) {
+    if (dax_target) {
+        chunk_mmap_guard =
+            std::make_shared<ChunkMmapGuard>(dax_target->memory());
+    } else if (!file_path.empty()) {
         chunk_mmap_guard =
             std::make_shared<ChunkMmapGuard>(data, size, file_path);
         mmap_target->TransferOwnership();
@@ -845,24 +858,28 @@ create_chunk(const FieldMeta& field_meta,
              bool mmap_populate,
              const std::string& file_path,
              proto::common::LoadPriority load_priority,
-             MmapChunkWritebackMode writeback_mode) {
+             MmapChunkWritebackMode writeback_mode,
+             const std::shared_ptr<storage::DaxRegionManager>& dax_allocator) {
     auto buffer = create_chunk_buffer(field_meta,
                                       array_vec,
                                       mmap_populate,
                                       file_path,
                                       load_priority,
-                                      writeback_mode);
+                                      writeback_mode,
+                                      dax_allocator);
     return make_chunk_from_buffer(field_meta, buffer, 0);
 }
 
 std::unordered_map<FieldId, std::shared_ptr<Chunk>>
-create_group_chunk(const std::vector<FieldId>& field_ids,
-                   const std::vector<FieldMeta>& field_metas,
-                   const std::vector<arrow::ArrayVector>& array_vec,
-                   bool mmap_populate,
-                   const std::string& file_path,
-                   proto::common::LoadPriority load_priority,
-                   MmapChunkWritebackMode writeback_mode) {
+create_group_chunk(
+    const std::vector<FieldId>& field_ids,
+    const std::vector<FieldMeta>& field_metas,
+    const std::vector<arrow::ArrayVector>& array_vec,
+    bool mmap_populate,
+    const std::string& file_path,
+    proto::common::LoadPriority load_priority,
+    MmapChunkWritebackMode writeback_mode,
+    const std::shared_ptr<storage::DaxRegionManager>& dax_allocator) {
     std::vector<std::shared_ptr<ChunkWriterBase>> cws;
     cws.reserve(field_ids.size());
     size_t total_aligned_size = 0, final_row_nums = 0;
@@ -897,7 +914,12 @@ create_group_chunk(const std::vector<FieldId>& field_ids,
     std::shared_ptr<ChunkTarget> target;
     std::shared_ptr<MemChunkTarget> mem_target;
     std::shared_ptr<MmapChunkTarget> mmap_target;
-    if (file_path.empty()) {
+    std::shared_ptr<DaxChunkTarget> dax_target;
+    if (dax_allocator) {
+        dax_target = std::make_shared<DaxChunkTarget>(*dax_allocator,
+                                                      total_aligned_size);
+        target = dax_target;
+    } else if (file_path.empty()) {
         mem_target =
             std::make_shared<MemChunkTarget>(total_aligned_size, mmap_populate);
         target = mem_target;
@@ -938,11 +960,17 @@ create_group_chunk(const std::vector<FieldId>& field_ids,
         cws[i].reset();
     }
 
+    if (dax_allocator) {
+        dax_allocator->CheckHealthy();
+    }
     auto data = target->release();
 
     // For mmap mode, create a shared mmap region manager
     std::shared_ptr<ChunkMmapGuard> chunk_mmap_guard = nullptr;
-    if (!file_path.empty()) {
+    if (dax_target) {
+        chunk_mmap_guard =
+            std::make_shared<ChunkMmapGuard>(dax_target->memory());
+    } else if (!file_path.empty()) {
         chunk_mmap_guard = std::make_shared<ChunkMmapGuard>(
             data, total_aligned_size, file_path);
         mmap_target->TransferOwnership();

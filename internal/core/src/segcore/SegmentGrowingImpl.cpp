@@ -523,6 +523,9 @@ SegmentGrowingImpl::EstimateSegmentResourceUsage(const Schema& schema) const {
 
     int64_t memory_bytes = 0;
     int64_t disk_bytes = 0;
+    int64_t dax_bytes = 0;
+    auto& mapped_bytes = storage::MmapManager::GetInstance().GetDaxAllocator()
+                             ? dax_bytes : disk_bytes;
 
     // 1. Timestamps: always in memory for now
     memory_bytes += num_rows * sizeof(Timestamp);
@@ -607,7 +610,7 @@ SegmentGrowingImpl::EstimateSegmentResourceUsage(const Schema& schema) const {
                     } else {
                         // SCANN_DVR or no interim index
                         if (growing_mmap_enabled) {
-                            disk_bytes += field_bytes;
+                            mapped_bytes += field_bytes;
                         } else {
                             memory_bytes += field_bytes;
                         }
@@ -615,7 +618,7 @@ SegmentGrowingImpl::EstimateSegmentResourceUsage(const Schema& schema) const {
                 }
             } else {
                 if (growing_mmap_enabled) {
-                    disk_bytes += field_bytes;
+                    mapped_bytes += field_bytes;
                 } else {
                     memory_bytes += field_bytes;
                 }
@@ -668,7 +671,7 @@ SegmentGrowingImpl::EstimateSegmentResourceUsage(const Schema& schema) const {
 
             // Scalar fields: memory or disk based on mmap setting
             if (growing_mmap_enabled) {
-                disk_bytes += field_bytes;
+                mapped_bytes += field_bytes;
             } else {
                 memory_bytes += field_bytes;
             }
@@ -701,7 +704,8 @@ SegmentGrowingImpl::EstimateSegmentResourceUsage(const Schema& schema) const {
     memory_bytes = static_cast<int64_t>(memory_bytes * kResourceSafetyMargin);
     disk_bytes = static_cast<int64_t>(disk_bytes * kResourceSafetyMargin);
 
-    return cachinglayer::ResourceUsage{memory_bytes, disk_bytes};
+    dax_bytes = static_cast<int64_t>(dax_bytes * kResourceSafetyMargin);
+    return cachinglayer::ResourceUsage{memory_bytes, disk_bytes, dax_bytes};
 }
 
 void
@@ -756,6 +760,7 @@ SegmentGrowingImpl::Insert(int64_t reserved_offset,
                            const int64_t* row_ids,
                            const Timestamp* timestamps_raw,
                            InsertRecordProto* insert_record_proto) {
+    storage::MmapManager::GetInstance().CheckHealthy();
     AssertInfo(insert_record_proto->num_rows() == num_rows,
                "Entities_raw count not equal to insert size");
     // protect schema being changed during insert
@@ -997,8 +1002,15 @@ SegmentGrowingImpl::Insert(int64_t reserved_offset,
     UpdateResourceTracking(*schema);
 
     // step 6: update small indexes
-    insert_record_.ack_responder_.AddSegment(reserved_offset,
-                                             reserved_offset + num_rows);
+    PublishRows(reserved_offset, reserved_offset + num_rows);
+}
+
+void
+SegmentGrowingImpl::PublishRows(int64_t begin, int64_t end) {
+    // Keep allocation and payload writes outside the publication guard.
+    auto guard = publication_gate_ ? publication_gate_->Lock()
+                                   : cachinglayer::PublicationGate::Guard{};
+    insert_record_.ack_responder_.AddSegment(begin, end);
 }
 
 void
@@ -1133,8 +1145,7 @@ SegmentGrowingImpl::load_field_data_internal(const LoadFieldDataInfo& infos) {
     }
 
     // step 5: update small indexes
-    insert_record_.ack_responder_.AddSegment(reserved_offset,
-                                             reserved_offset + num_rows);
+    PublishRows(reserved_offset, reserved_offset + num_rows);
 }
 
 void
@@ -1433,8 +1444,7 @@ SegmentGrowingImpl::load_column_group_data_internal(
     }
 
     // step 5: update small indexes
-    insert_record_.ack_responder_.AddSegment(reserved_offset,
-                                             reserved_offset + num_rows);
+    PublishRows(reserved_offset, reserved_offset + num_rows);
 }
 
 SegcoreError
@@ -3325,8 +3335,7 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path) {
         }
     }
 
-    insert_record_.ack_responder_.AddSegment(reserved_offset,
-                                             reserved_offset + num_rows);
+    PublishRows(reserved_offset, reserved_offset + num_rows);
 }
 
 std::unordered_map<FieldId, std::vector<FieldDataPtr>>

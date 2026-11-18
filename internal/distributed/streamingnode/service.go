@@ -41,6 +41,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/componentutil"
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
+	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	streamingserviceinterceptor "github.com/milvus-io/milvus/internal/util/streamingutil/service/interceptor"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
@@ -192,7 +193,7 @@ func (s *Server) stop() {
 
 // Health check the health status of streamingnode.
 func (s *Server) Health(ctx context.Context) commonpb.StateCode {
-	resp, _ := s.componentState.GetComponentStates(ctx, &milvuspb.GetComponentStatesRequest{})
+	resp, _ := s.GetComponentStates(ctx, &milvuspb.GetComponentStatesRequest{})
 	return resp.GetState().StateCode
 }
 
@@ -354,7 +355,7 @@ func (s *Server) initGRPCServer() {
 		grpc.StatsHandler(tracer.GetDynamicOtelGrpcServerStatsHandler()),
 		utils.EnableInternalTLS("StreamingNode"),
 	)
-	streamingpb.RegisterStreamingNodeStateServiceServer(s.grpcServer, s.componentState)
+	streamingpb.RegisterStreamingNodeStateServiceServer(s.grpcServer, s)
 }
 
 // startGRPCServer starts the grpc server.
@@ -375,4 +376,12 @@ func (s *Server) startGPRCServer(ctx context.Context) error {
 	}()
 	funcutil.CheckGrpcReady(ctx, errCh)
 	return <-errCh
+}
+
+func (s *Server) GetComponentStates(ctx context.Context, req *milvuspb.GetComponentStatesRequest) (*milvuspb.ComponentStates, error) {
+	resp, err := s.componentState.GetComponentStates(ctx, req)
+	if err == nil && resp.GetState().GetStateCode() == commonpb.StateCode_Healthy && initcore.CheckMmapHealth() != nil {
+		resp.State.StateCode = commonpb.StateCode_Abnormal
+	}
+	return resp, err
 }

@@ -242,8 +242,6 @@ func classForCode(c SegcoreCode) (segcoreClass, bool) {
 	// Transient system errors -> retriable (a retry / reroute to another replica
 	// can succeed): object storage, local IO, OOM, mmap, field-not-loaded,
 	// insufficient resource, and the retriable storage fallback (2045).
-	// InsufficientResource has NO segcore producer as of this writing; retriable
-	// is inference from the name, not from an audited throw site.
 	case CodeFileOpenFailed, CodeFileCreateFailed, CodeFileReadFailed, CodeFileWriteFailed,
 		CodeS3Error, CodeFieldNotLoaded, CodeMemAllocateFailed, CodeMmapError,
 		CodeInsufficientResource, CodeStorageTransientError:

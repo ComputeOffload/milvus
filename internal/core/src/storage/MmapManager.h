@@ -21,15 +21,14 @@
 #include <mutex>
 
 #include "log/Log.h"
+#include "storage/MmapBackend.h"
+#include "storage/DaxRegionManager.h"
 #include "storage/MmapChunkManager.h"
 #include "storage/Types.h"
 
 namespace milvus::storage {
 /**
  * @brief MmapManager(singleton)
- * MmapManager holds all mmap components;
- * all mmap components use mmapchunkmanager to allocate mmap space;
- * no thread safe, only one thread init in segcore.
  */
 class MmapManager {
  private:
@@ -53,22 +52,37 @@ class MmapManager {
     }
     void
     Init(const MmapConfig& config) {
-        if (init_flag_ == false) {
-            std::lock_guard<std::mutex> lock(
-                init_mutex_);  // in case many threads call init
-            mmap_config_ = config;
-            if (mcm_ == nullptr) {
-                mcm_ = std::make_shared<MmapChunkManager>(
-                    mmap_config_.mmap_path,
-                    mmap_config_.disk_limit,
-                    mmap_config_.fix_file_size);
+        ValidateMmapBackendConfig(config);
+        std::lock_guard<std::mutex> lock(init_mutex_);
+        if (init_flag_) {
+            if (config.backend != mmap_config_.backend ||
+                (config.backend == "dax" &&
+                 config.dax_path != mmap_config_.dax_path)) {
+                ThrowInfo(ConfigInvalid,
+                          "mmap backend/path cannot change without a process "
+                          "restart");
             }
-            LOG_INFO("Init MmapConfig with MmapConfig: {}",
-                     mmap_config_.ToString());
-            init_flag_ = true;
-        } else {
             LOG_WARN("mmap manager has been inited.");
+            return;
         }
+        auto backend = CreateMmapBackend(config);
+        std::shared_ptr<DaxRegionManager> dax_allocator;
+        MmapChunkManagerPtr mcm;
+        if (backend.kind == MmapBackendKind::Dax) {
+            dax_allocator =
+                std::make_shared<DaxRegionManager>(std::move(backend.region));
+            mcm = std::make_shared<MmapChunkManager>(dax_allocator);
+        } else {
+            mcm = std::make_shared<MmapChunkManager>(
+                config.mmap_path, config.disk_limit, config.fix_file_size);
+        }
+        mmap_config_ = config;
+        backend_ = std::move(backend);
+        mcm_ = std::move(mcm);
+        dax_allocator_ = std::move(dax_allocator);
+        LOG_INFO("Init MmapConfig with MmapConfig: {}",
+                 mmap_config_.ToString());
+        init_flag_ = true;
     }
 
     MmapChunkManagerPtr
@@ -83,10 +97,36 @@ class MmapManager {
         return mmap_config_;
     }
 
+    std::shared_ptr<DaxRegionManager>
+    GetDaxAllocator() const {
+        if (!init_flag_) {
+            return nullptr;
+        }
+        return dax_allocator_;
+    }
+
+    void
+    CheckHealthy(bool force = false) const {
+        if (auto allocator = GetDaxAllocator()) {
+            allocator->CheckHealthy(force);
+        }
+    }
+
+    std::shared_ptr<cachinglayer::PublicationGate>
+    GetPublicationGate() const {
+        if (auto allocator = GetDaxAllocator()) {
+            return allocator->GetPublicationGate();
+        }
+        return nullptr;
+    }
+
  private:
+    friend class DaxPublicationTestPeer;
     mutable std::mutex init_mutex_;
     MmapConfig mmap_config_;
+    MmapBackend backend_;
     MmapChunkManagerPtr mcm_ = nullptr;
+    std::shared_ptr<DaxRegionManager> dax_allocator_;
     std::atomic<bool> init_flag_ = false;
 };
 

@@ -372,7 +372,8 @@ create_chunk_buffer(
     const std::string& file_path = "",
     proto::common::LoadPriority load_priority =
         proto::common::LoadPriority::HIGH,
-    MmapChunkWritebackMode writeback_mode = MmapChunkWritebackMode::Disabled);
+    MmapChunkWritebackMode writeback_mode = MmapChunkWritebackMode::Disabled,
+    const std::shared_ptr<storage::DaxRegionManager>& dax_allocator = nullptr);
 
 // Create a Chunk view from an existing ChunkBuffer. Multiple Chunk instances
 // created from the same buffer will share the same underlying memory via
@@ -390,7 +391,8 @@ create_chunk(
     const std::string& file_path = "",
     proto::common::LoadPriority load_priority =
         proto::common::LoadPriority::HIGH,
-    MmapChunkWritebackMode writeback_mode = MmapChunkWritebackMode::Disabled);
+    MmapChunkWritebackMode writeback_mode = MmapChunkWritebackMode::Disabled,
+    const std::shared_ptr<storage::DaxRegionManager>& dax_allocator = nullptr);
 
 std::unordered_map<FieldId, std::shared_ptr<Chunk>>
 create_group_chunk(
@@ -401,7 +403,8 @@ create_group_chunk(
     const std::string& file_path = "",
     proto::common::LoadPriority load_priority =
         proto::common::LoadPriority::HIGH,
-    MmapChunkWritebackMode writeback_mode = MmapChunkWritebackMode::Disabled);
+    MmapChunkWritebackMode writeback_mode = MmapChunkWritebackMode::Disabled,
+    const std::shared_ptr<storage::DaxRegionManager>& dax_allocator = nullptr);
 
 arrow::ArrayVector
 read_single_column_batches(std::shared_ptr<arrow::RecordBatchReader> reader);

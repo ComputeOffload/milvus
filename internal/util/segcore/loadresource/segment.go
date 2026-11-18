@@ -42,11 +42,14 @@ import (
 type SegmentResourceUsage struct {
 	MemoryBytes         uint64
 	DiskBytes           uint64
+	DaxBytes            uint64
 	MmapFieldCount      int
 	FieldGPUMemoryBytes []uint64
 }
 
 type SegmentFinalEstimateOptions struct {
+	// QueryNode-local placement only; coordinators leave this false.
+	DaxMmap                            bool
 	MmapVectorField                    bool
 	MmapScalarField                    bool
 	MmapJSONStats                      bool
@@ -76,6 +79,7 @@ func DefaultSegmentFinalEstimateOptions() SegmentFinalEstimateOptions {
 }
 
 type SegmentLoadingEstimateOptions struct {
+	DaxMmap                            bool
 	MmapVectorField                    bool
 	MmapScalarField                    bool
 	MmapJSONStats                      bool
@@ -209,7 +213,10 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 				fieldIndexInfo.GetBuildID())
 		}
 		evictable.MemoryBytes += estimate.FinalMemoryBytes
-		evictable.DiskBytes += estimate.FinalDiskBytes
+		diskBytes, daxBytes := estimate.splitDiskAndDax(estimate.FinalDiskBytes,
+			options.DaxMmap, isIndexMmapEnable(fieldSchema, fieldIndexInfo))
+		evictable.DiskBytes += diskBytes
+		evictable.DaxBytes += daxBytes
 
 		if estimate.HasRawData && !options.PreferFieldDataWhenIndexHasRawData {
 			delete(id2Binlogs, fieldID)
@@ -271,8 +278,12 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 		}
 
 		if isVectorType {
-			if options.MmapVectorField {
-				evictable.DiskBytes += binlogSize
+			if mmapEnabled {
+				if options.DaxMmap {
+					evictable.DaxBytes += binlogSize
+				} else {
+					evictable.DiskBytes += binlogSize
+				}
 			} else {
 				evictable.MemoryBytes += binlogSize
 			}
@@ -285,7 +296,11 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 				evictable.MemoryBytes += binlogSize
 			}
 		} else {
-			evictable.DiskBytes += binlogSize
+			if options.DaxMmap {
+				evictable.DaxBytes += binlogSize
+			} else {
+				evictable.DiskBytes += binlogSize
+			}
 		}
 	}
 
@@ -304,7 +319,11 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 	for _, stats := range loadInfo.GetJsonKeyStatsLogs() {
 		size := uint64(math.Ceil(float64(stats.GetMemorySize()) * options.JSONKeyStatsExpansionFactor))
 		if options.MmapJSONStats {
-			evictable.DiskBytes += size
+			if options.DaxMmap {
+				evictable.DaxBytes += size
+			} else {
+				evictable.DiskBytes += size
+			}
 		} else {
 			evictable.MemoryBytes += size
 		}
@@ -314,13 +333,18 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 		indexFileBytes := uint64(math.Ceil(float64(stats.GetMemorySize()) * options.TextIndexExpansionFactor))
 		evictable.MemoryBytes += validityBitmapBytes
 		if options.MmapScalarField {
-			evictable.DiskBytes += indexFileBytes
+			if options.DaxMmap {
+				evictable.DaxBytes += indexFileBytes
+			} else {
+				evictable.DiskBytes += indexFileBytes
+			}
 		} else {
 			evictable.MemoryBytes += indexFileBytes
 		}
 	}
 
 	return SegmentResourceUsage{
+		DaxBytes:    inevictable.DaxBytes + evictable.DaxBytes,
 		MemoryBytes: inevictable.MemoryBytes + applyTieredRatio(evictable.MemoryBytes, options.TieredEvictionEnabled, options.TieredEvictableMemoryCacheRatio),
 		DiskBytes:   inevictable.DiskBytes + applyTieredRatio(evictable.DiskBytes, options.TieredEvictionEnabled, options.TieredEvictableDiskCacheRatio),
 	}, nil
@@ -333,7 +357,7 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 //   - when tiered eviction is disabled, the result is the max resource usage of both
 //     the segment evictable and inevictable part
 func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, options SegmentLoadingEstimateOptions, runner Runner) (SegmentResourceUsage, error) {
-	var segMemoryLoadingSize, segDiskLoadingSize uint64
+	var segMemoryLoadingSize, segDiskLoadingSize, segDaxLoadingSize uint64
 	var indexMemorySize uint64
 	var fieldGPUMemorySize []uint64
 
@@ -373,7 +397,11 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 
 			if !options.TieredEvictionEnabled {
 				indexMemorySize += estimateResult.MaxMemoryBytes
-				segDiskLoadingSize += estimateResult.MaxDiskBytes
+				// MaxDiskBytes already includes the native index's loading peak.
+				diskBytes, daxBytes := estimateResult.splitDiskAndDax(estimateResult.MaxDiskBytes,
+					options.DaxMmap, isIndexMmapEnable(fieldSchema, fieldIndexInfo))
+				segDiskLoadingSize += diskBytes
+				segDaxLoadingSize += daxBytes
 			}
 
 			if gpuIndexRequiresGpu(fieldIndexInfo.IndexParams) {
@@ -468,9 +496,13 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 		}
 
 		if isVectorType {
-			if options.MmapVectorField {
+			if mmapEnabled {
 				if !options.TieredEvictionEnabled {
-					segDiskLoadingSize += binlogSize
+					if options.DaxMmap {
+						segDaxLoadingSize += binlogSize
+					} else {
+						segDiskLoadingSize += binlogSize
+					}
 				}
 			} else {
 				if !options.TieredEvictionEnabled {
@@ -497,7 +529,11 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 			}
 		} else {
 			if !options.TieredEvictionEnabled {
-				segDiskLoadingSize += uint64(loadingFieldBinlogMemorySize(fieldBinlog))
+				if options.DaxMmap {
+					segDaxLoadingSize += binlogSize
+				} else {
+					segDiskLoadingSize += uint64(loadingFieldBinlogMemorySize(fieldBinlog))
+				}
 			}
 		}
 	}
@@ -569,7 +605,12 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 	for _, jsonKeyStats := range loadInfo.GetJsonKeyStatsLogs() {
 		if options.MmapJSONStats {
 			if !options.TieredEvictionEnabled {
-				segDiskLoadingSize += uint64(float64(jsonKeyStats.GetMemorySize()) * options.JSONKeyStatsExpansionFactor)
+				bytes := uint64(float64(jsonKeyStats.GetMemorySize()) * options.JSONKeyStatsExpansionFactor)
+				if options.DaxMmap {
+					segDaxLoadingSize += bytes
+				} else {
+					segDiskLoadingSize += bytes
+				}
 			}
 		} else {
 			if !options.TieredEvictionEnabled {
@@ -604,7 +645,11 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 		indexFileBytes := uint64(float64(textStats.GetMemorySize()) * options.TextIndexExpansionFactor)
 		segMemoryLoadingSize += validityBitmapBytes
 		if options.MmapScalarField {
-			segDiskLoadingSize += indexFileBytes
+			if options.DaxMmap {
+				segDaxLoadingSize += indexFileBytes
+			} else {
+				segDiskLoadingSize += indexFileBytes
+			}
 		} else {
 			segMemoryLoadingSize += indexFileBytes
 		}
@@ -613,6 +658,7 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 	return SegmentResourceUsage{
 		MemoryBytes:         segMemoryLoadingSize + indexMemorySize + structArrayOffsetsSize,
 		DiskBytes:           segDiskLoadingSize,
+		DaxBytes:            segDaxLoadingSize,
 		FieldGPUMemoryBytes: fieldGPUMemorySize,
 	}, nil
 }

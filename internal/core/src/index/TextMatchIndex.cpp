@@ -228,16 +228,24 @@ TextMatchIndex::Load(const Config& config, milvus::OpContext* op_ctx) {
     // file manager.
     LoadIndexMetas(files_value, config);
     RetainTantivyIndexFiles(files_value);
-    disk_file_manager_->CacheTextLogToDisk(files_value, load_priority);
-    if (!(tantivy_index_exist(prefix.c_str()))) {
-        ThrowInfo(ErrorCode::DataFormatBroken, "index not exist: {}", prefix);
-    }
-
     auto load_in_mmap =
         GetValueFromConfig<bool>(config, ENABLE_MMAP).value_or(true);
+    if (load_in_mmap && this->index_mmap_->IsDax()) {
+        disk_file_manager_->CacheIndexToDax(
+            files_value, prefix, load_priority, this->index_mmap_);
+    } else {
+        disk_file_manager_->CacheTextLogToDisk(files_value, load_priority);
+        if (!(tantivy_index_exist(prefix.c_str()))) {
+            ThrowInfo(
+                ErrorCode::DataFormatBroken, "index not exist: {}", prefix);
+        }
+    }
 
-    wrapper_ = std::make_shared<TantivyIndexWrapper>(
-        prefix.c_str(), load_in_mmap, milvus::index::SetBitsetSealed);
+    wrapper_ =
+        std::make_shared<TantivyIndexWrapper>(prefix.c_str(),
+                                              load_in_mmap,
+                                              milvus::index::SetBitsetSealed,
+                                              this->index_mmap_);
 
     if (!load_in_mmap) {
         // the index is loaded in ram, so we can remove files in advance
@@ -247,6 +255,7 @@ TextMatchIndex::Load(const Config& config, milvus::OpContext* op_ctx) {
     // V2 has its own multi-file loader and therefore does not pass through
     // InvertedIndexTantivy::Load()/LoadEntries().
     FinalizeSealed(/*release_null_offsets=*/true);
+    FinalizeLoadResourceUsage();
 }
 
 // Add text for sealed segment

@@ -26,6 +26,8 @@ import "C"
 
 import (
 	"context"
+	"math"
+	"strings"
 	"unsafe"
 
 	"github.com/cockroachdb/errors"
@@ -49,7 +51,10 @@ type IndexResourceUsage struct {
 	MaxDiskBytes     uint64
 	FinalMemoryBytes uint64
 	FinalDiskBytes   uint64
-	HasRawData       bool
+	// MmapIDBytes is the ID-array portion already included in both disk estimates.
+	MmapIDBytes     uint64
+	HasRawData      bool
+	HasInternalMmap bool
 }
 
 type Runner func(func() error) error
@@ -83,12 +88,16 @@ func EstimateIndexLoadResourceWithRunner(_ context.Context, field *schemapb.Fiel
 
 	var estimate C.LoadResourceRequest
 	var status C.CStatus
+	var mmapIDBytes uint64
 	if err := run(runner, func() error {
 		status = C.EstimateLoadIndexResourceFromSerializedInfo(
 			(*C.uint8_t)(unsafe.Pointer(&marshaled[0])),
 			(C.uint64_t)(len(marshaled)),
 			&estimate,
 		)
+		if status.error_code == 0 {
+			mmapIDBytes = estimateMmapIDBytes(info)
+		}
 		return nil
 	}); err != nil {
 		return IndexResourceUsage{}, err
@@ -96,7 +105,42 @@ func EstimateIndexLoadResourceWithRunner(_ context.Context, field *schemapb.Fiel
 	if err := consumeCStatus(&status); err != nil {
 		return IndexResourceUsage{}, errors.Wrap(err, "EstimateLoadIndexResourceFromSerializedInfo failed")
 	}
-	return indexResourceUsageFromC(&estimate), nil
+	usage := indexResourceUsageFromC(&estimate)
+	usage.HasInternalMmap = minHashUsesMmap(info.GetIndexParams())
+	usage.MmapIDBytes = mmapIDBytes
+	return usage, nil
+}
+
+// Match native IdMapMmapDiskCost for disk-loaded vector indexes.
+func estimateMmapIDBytes(info *cgopb.LoadIndexInfo) uint64 {
+	params := info.GetIndexParams()
+	if info.GetNumRows() <= 0 || !typeutil.IsVectorType(info.GetField().GetDataType()) ||
+		(!strings.EqualFold(params["enable_mmap_i2o_map"], "true") &&
+			!strings.EqualFold(params["enable_mmap_o2i_map"], "true")) {
+		return 0
+	}
+	indexType := C.CString(params[common.IndexTypeKey])
+	defer C.free(unsafe.Pointer(indexType))
+	if !bool(C.IsLoadWithDisk(indexType, C.int(info.GetIndexEngineVersion()))) {
+		return 0
+	}
+	const idBytes = uint64(4) // native int32_t ID-array estimate
+	rows := uint64(info.GetNumRows())
+	if rows > math.MaxUint64/idBytes {
+		return math.MaxUint64
+	}
+	return rows * idBytes
+}
+
+func (usage IndexResourceUsage) splitDiskAndDax(diskBytes uint64, daxMmap, mmapPayload bool) (uint64, uint64) {
+	if !daxMmap {
+		return diskBytes, 0
+	}
+	if mmapPayload || usage.HasInternalMmap {
+		return 0, diskBytes
+	}
+	daxBytes := min(diskBytes, usage.MmapIDBytes)
+	return diskBytes - daxBytes, daxBytes
 }
 
 func run(runner Runner, fn func() error) error {
@@ -173,6 +217,15 @@ func isIndexMmapEnable(field *schemapb.FieldSchema, index *querypb.FieldIndexInf
 	}
 	return indexparamcheck.IsScalarMmapIndex(indexType) &&
 		(paramtable.Get().QueryNodeCfg.MmapScalarIndex.GetAsBool() || enableMmap)
+}
+
+// MINHASH selects mmap independently of the generic MMAP feature.
+func minHashUsesMmap(params map[string]string) bool {
+	if params[common.IndexTypeKey] == "MINHASH_LSH" {
+		inMemory, present := params["mh_lsh_code_in_mem"]
+		return (present && !strings.EqualFold(inMemory, "true")) || strings.EqualFold(params["with_raw_data"], "true")
+	}
+	return false
 }
 
 func getIndexWarmupPolicy(field *schemapb.FieldSchema, index *querypb.FieldIndexInfo) string {

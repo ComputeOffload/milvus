@@ -4423,6 +4423,8 @@ type queryNodeConfig struct {
 	MmapDirPath ParamItem `refreshable:"false"`
 	// Deprecated: Since 2.4.7, use `MmapVectorField`/`MmapVectorIndex`/`MmapScalarField`/`MmapScalarIndex` instead
 	MmapEnabled                         ParamItem `refreshable:"false"`
+	MmapBackend                         ParamItem `refreshable:"false"`
+	MmapDaxPath                         ParamItem `refreshable:"false"`
 	MmapVectorField                     ParamItem `refreshable:"false"`
 	MmapVectorIndex                     ParamItem `refreshable:"false"`
 	MmapScalarField                     ParamItem `refreshable:"false"`
@@ -5297,6 +5299,24 @@ This defaults to true, indicating that Milvus creates temporary index for growin
 		},
 	}
 	p.MmapDirPath.Init(base.mgr)
+
+	p.MmapBackend = ParamItem{
+		Key:          "queryNode.mmap.backend",
+		Version:      "2.6.0",
+		DefaultValue: "file",
+		Doc:          "Mmap backend for QueryNode and StreamingNode: file or dax. Requires restart. Does not enable mmap for otherwise ineligible data.",
+		Export:       true,
+	}
+	p.MmapBackend.Init(base.mgr)
+
+	p.MmapDaxPath = ParamItem{
+		Key:          "queryNode.mmap.dax.path",
+		Version:      "2.6.0",
+		DefaultValue: "",
+		Doc:          "Absolute Linux device-DAX path for backend=dax. The device must be exclusive to this process. Requires restart; ignored by backend=file.",
+		Export:       true,
+	}
+	p.MmapDaxPath.Init(base.mgr)
 
 	p.MmapEnabled = ParamItem{
 		Key:          "queryNode.mmap.mmapEnabled",

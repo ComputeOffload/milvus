@@ -160,6 +160,8 @@ class MilvusConan(ConanFile):
         # In Conan 2, we use generators_folder (cmake_build/conan/) parent to get cmake_build/lib.
         build_dir = os.path.join(self.generators_folder, "..")
         for dep in self.dependencies.values():
+            if dep.ref.name == "milvus-common":
+                continue
             if dep.package_folder:
                 copy(self, "*.so*", src=os.path.join(dep.package_folder, "lib"),
                      dst=os.path.join(build_dir, "lib"))

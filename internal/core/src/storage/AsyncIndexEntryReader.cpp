@@ -276,7 +276,9 @@ struct EntryState {
         : plan(entry_plan),
           source(source),
           slices(BuildSlices(
-              source, std::holds_alternative<FileEntryTarget>(plan.target))),
+              source,
+              std::holds_alternative<FileEntryTarget>(plan.target) &&
+                  !std::get<FileEntryTarget>(plan.target).staging->IsDax())),
           slice_crcs(slices.size()),
           remaining_slices(slices.size()) {
     }
@@ -434,7 +436,7 @@ PrepareFileTargetAsync(const FileEntryTarget* target,
         co_return;
     }
     auto parent = std::filesystem::path(staging.path).parent_path();
-    if (!parent.empty()) {
+    if (!staging.IsDax() && !parent.empty()) {
         std::error_code error;
         std::filesystem::create_directories(parent, error);
         if (error) {
@@ -555,7 +557,10 @@ AsyncIndexEntryReader::ReadEntriesAsyncImpl(
             std::vector<uint8_t> buffer;
             std::span<uint8_t> target;
             auto* file = std::get_if<FileEntryTarget>(&state->plan.target);
-            if (file != nullptr) {
+            if (file != nullptr && file->staging->IsDax()) {
+                target = {file->staging->Data() + file->offset + slice.offset,
+                          slice.bytes};
+            } else if (file != nullptr) {
                 // Padding belongs to this entry's reserved target region. Never
                 // extend a write into the next entry, even on buffered I/O.
                 auto write_bytes = slice.bytes;
@@ -589,7 +594,7 @@ AsyncIndexEntryReader::ReadEntriesAsyncImpl(
                              "AsyncIndexEntryReader::SliceFinalize");
             state->slice_crcs[slice_index] = RangeCrc{
                 Crc32cValue(target.data(), target.size()), target.size()};
-            if (file != nullptr) {
+            if (file != nullptr && !file->staging->IsDax()) {
                 co_await RunLocalFileIOAsync(
                     [&] {
                         ThrowIfCancelled(cancellation_token,

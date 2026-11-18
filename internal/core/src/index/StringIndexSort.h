@@ -394,6 +394,11 @@ class StringIndexSortMemoryImpl : public StringIndexSortImpl {
 
 class StringIndexSortMmapImpl : public StringIndexSortImpl {
  public:
+    explicit StringIndexSortMmapImpl(
+        std::shared_ptr<storage::IndexMmapStorage> mappings =
+            std::make_shared<storage::IndexMmapStorage>())
+        : index_mmap_(std::move(mappings)) {
+    }
     ~StringIndexSortMmapImpl();
 
     // Helper struct to access separated string and posting list data
@@ -559,6 +564,7 @@ class StringIndexSortMmapImpl : public StringIndexSortImpl {
                  std::vector<int32_t>& idx_to_offsets,
                  bool skip_idx_to_offsets = false);
 
+    std::shared_ptr<storage::IndexMmapStorage> index_mmap_;
     char* mmap_data_ = nullptr;
     size_t mmap_size_ = 0;
     size_t data_size_ = 0;  // Actual data size without padding

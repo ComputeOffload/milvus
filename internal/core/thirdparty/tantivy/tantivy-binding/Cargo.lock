@@ -4042,6 +4042,7 @@ dependencies = [
  "reqwest",
  "scopeguard",
  "serde_json",
+ "stable_deref_trait",
  "tantivy 0.21.1",
  "tantivy 0.23.0",
  "tar",

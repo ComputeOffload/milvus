@@ -302,6 +302,7 @@ HybridScalarIndex<T>::GetInternalIndex() {
         ThrowInfo(UnexpectedError,
                   "unknown index type when get internal index");
     }
+    internal_index_->SetMmapStorage(this->index_mmap_);
     return internal_index_;
 }
 
@@ -332,6 +333,7 @@ HybridScalarIndex<std::string>::GetInternalIndex() {
         ThrowInfo(UnexpectedError,
                   "unknown index type when get internal index");
     }
+    internal_index_->SetMmapStorage(this->index_mmap_);
     return internal_index_;
 }
 
@@ -487,6 +489,7 @@ HybridScalarIndex<T>::Load(const BinarySet& binary_set, const Config& config) {
 
     is_built_ = true;
     ComputeByteSize();
+    this->FinalizeLoadResourceUsage();
 }
 
 template <typename T>
@@ -519,6 +522,7 @@ HybridScalarIndex<T>::Load(milvus::tracer::TraceContext ctx,
 
     is_built_ = true;
     ComputeByteSize();
+    this->FinalizeLoadResourceUsage();
 }
 
 template <typename T>

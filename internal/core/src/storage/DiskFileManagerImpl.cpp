@@ -69,6 +69,8 @@
 #include "storage/Types.h"
 #include "storage/Util.h"
 
+#include "storage/IndexPayloadWriter.h"
+
 namespace milvus::storage {
 
 namespace {
@@ -483,7 +485,8 @@ void
 DiskFileManagerImpl::CacheIndexToDiskInternal(
     const std::vector<std::string>& remote_files,
     const std::string& local_index_prefix,
-    milvus::proto::common::LoadPriority priority) {
+    milvus::proto::common::LoadPriority priority,
+    std::shared_ptr<IndexMmapStorage> storage) {
     auto local_chunk_manager =
         LocalChunkManagerSingleton::GetInstance().GetChunkManager();
 
@@ -516,7 +519,28 @@ DiskFileManagerImpl::CacheIndexToDiskInternal(
         auto prefix = slices.first;
         auto local_index_file_name =
             local_index_prefix + prefix.substr(prefix.find_last_of('/') + 1);
-        local_chunk_manager->CreateFile(local_index_file_name);
+        const bool dax = storage && storage->IsDax();
+        size_t payload_size = std::numeric_limits<size_t>::max();
+        if (dax) {
+            payload_size = 0;
+            for (const auto slice : slices.second) {
+                auto pending =
+                    GetObjectData(rcm_.get(),
+                                  {prefix + "_" + std::to_string(slice)},
+                                  milvus::PriorityForLoad(priority));
+                storage::ProcessFuturesInOrder(
+                    pending, [&](std::unique_ptr<DataCodec> codec) {
+                        const auto bytes = codec->PayloadSize();
+                        if (bytes >
+                            std::numeric_limits<size_t>::max() - payload_size)
+                            ThrowInfo(DataFormatBroken,
+                                      "index payload size overflow");
+                        payload_size += bytes;
+                    });
+            }
+        } else {
+            local_chunk_manager->CreateFile(local_index_file_name);
+        }
 
         // Get the remote files
         std::vector<std::string> batch_remote_files;
@@ -526,8 +550,10 @@ DiskFileManagerImpl::CacheIndexToDiskInternal(
             uint64_t(DEFAULT_FIELD_MAX_MEMORY_LIMIT / FILE_SLICE_SIZE.load());
 
         {
-            auto file_writer = storage::FileWriter(
+            auto file_writer = storage::IndexPayloadWriter(
+                storage,
                 local_index_file_name,
+                payload_size,
                 storage::io::GetPriorityFromLoadPriority(priority));
             auto appendIndexFiles = [&]() {
                 auto index_chunks_futures =
@@ -557,10 +583,72 @@ DiskFileManagerImpl::CacheIndexToDiskInternal(
             file_writer.Finish();
         }
 
-        local_paths_.emplace_back(local_index_file_name);
+        if (!dax)
+            local_paths_.emplace_back(local_index_file_name);
         // TODO: remove this log when #45590 is solved
         LOG_INFO("CacheIndexToDisk: cached file {}", local_index_file_name);
     }
+}
+
+void
+DiskFileManagerImpl::CacheIndexToDax(
+    const std::vector<std::string>& remote_files,
+    const std::string& prefix,
+    milvus::proto::common::LoadPriority priority,
+    const std::shared_ptr<IndexMmapStorage>& storage) {
+    AssertInfo(storage && storage->IsDax(), "DAX index destination required");
+    CacheIndexToDiskInternal(remote_files, prefix, priority, storage);
+}
+
+std::optional<std::vector<uint8_t>>
+DiskFileManagerImpl::ReadIndexFileToMemory(
+    const std::vector<std::string>& remote_files,
+    const std::string& file_name,
+    milvus::proto::common::LoadPriority priority,
+    size_t max_bytes) {
+    std::map<uint64_t, std::string> slices;
+    const auto prefix = file_name + "_";
+    for (const auto& path : remote_files) {
+        const auto name = path.substr(path.find_last_of('/') + 1);
+        if (name.compare(0, prefix.size(), prefix) != 0)
+            continue;
+        const auto suffix = name.substr(prefix.size());
+        uint64_t number = 0;
+        if (suffix.empty())
+            ThrowInfo(DataFormatBroken, "empty index slice number: {}", path);
+        for (const char digit : suffix) {
+            if (digit < '0' || digit > '9' ||
+                number >
+                    (std::numeric_limits<uint64_t>::max() - (digit - '0')) / 10)
+                ThrowInfo(DataFormatBroken, "invalid index slice: {}", path);
+            number = number * 10 + (digit - '0');
+        }
+        if (!slices.emplace(number, path).second)
+            ThrowInfo(DataFormatBroken, "duplicate index slice: {}", path);
+    }
+    if (slices.empty())
+        return std::nullopt;
+    uint64_t expected = 0;
+    for (const auto& [number, path] : slices) {
+        if (number != expected++)
+            ThrowInfo(DataFormatBroken, "missing index slice before {}", path);
+    }
+    std::vector<uint8_t> bytes;
+    for (const auto& [number, path] : slices) {
+        if (bytes.size() == max_bytes)
+            break;
+        auto pending = GetObjectData(
+            rcm_.get(), {path}, milvus::PriorityForLoad(priority));
+        ProcessFuturesInOrder(pending, [&](std::unique_ptr<DataCodec> codec) {
+            const auto length = std::min<size_t>(codec->PayloadSize(),
+                                                 max_bytes - bytes.size());
+            const auto old_size = bytes.size();
+            bytes.resize(old_size + length);
+            if (length)
+                memcpy(bytes.data() + old_size, codec->PayloadData(), length);
+        });
+    }
+    return bytes;
 }
 
 void

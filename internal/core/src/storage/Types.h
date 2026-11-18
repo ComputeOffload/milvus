@@ -166,6 +166,8 @@ struct MmapConfig {
     bool mmap_writeback{false};
     bool json_stats_enable_mmap;
     std::string json_stats_mmap_path;
+    std::string backend{"file"};
+    std::string dax_path;
     bool
     GetEnableGrowingMmap() const {
         return growing_enable_mmap;
@@ -228,7 +230,8 @@ struct MmapConfig {
            << vector_field_enable_mmap << ", mmap_writeback=" << std::boolalpha
            << mmap_writeback << ", json_stats_enable_mmap=" << std::boolalpha
            << json_stats_enable_mmap
-           << ", json_stats_mmap_path=" << json_stats_mmap_path << "]";
+           << ", json_stats_mmap_path=" << json_stats_mmap_path
+           << ", backend=" << backend << ", dax_path=" << dax_path << "]";
         return ss.str();
     }
 };

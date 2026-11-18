@@ -476,7 +476,8 @@ class BitmapIndex : public ScalarIndex<T> {
                   size_t data_size,
                   size_t index_length,
                   milvus::proto::common::LoadPriority priority,
-                  bool rebuild_validity_from_postings);
+                  bool rebuild_validity_from_postings,
+                  folly::CancellationToken token = {});
 
     void
     UnmapIndexData();

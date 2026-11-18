@@ -105,14 +105,14 @@ class FMIndex : public ScalarIndex<std::string> {
         // fm_ may view the mmap'd region (LoadView path); unmap after the
         // wrapper body runs and before fm_'s own (view-only) destruction.
         if (is_mmap_ && mmap_data_ != nullptr && mmap_data_ != MAP_FAILED) {
-            munmap(mmap_data_, mmap_size_);
+            this->index_mmap_->Unmap(mmap_data_, mmap_size_);
             // Remove the whole generated index directory through the file
             // manager's lifecycle fence, rather than unlinking only the staged
             // blob and leaving its parent directory behind.  The load path's
             // write lease has already been released by now, so cleanup is
             // immediate in the normal case; if another writer is still active,
             // DiskFileManagerImpl defers removal until its last lease exits.
-            if (disk_file_manager_ != nullptr) {
+            if (disk_file_manager_ != nullptr && !index_mmap_->IsDax()) {
                 disk_file_manager_->RemoveIndexFiles();
             }
         }

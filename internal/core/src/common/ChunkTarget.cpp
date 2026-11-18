@@ -110,4 +110,36 @@ size_t
 MmapChunkTarget::tell() {
     return size_;
 }
+
+DaxChunkTarget::DaxChunkTarget(storage::DaxRegionManager& allocator,
+                               size_t capacity)
+    : memory_(allocator.Allocate(capacity, ALIGNED_SIZE)) {
+}
+
+void
+DaxChunkTarget::write(const void* data, size_t size) {
+    AssertInfo(!released_, "cannot write a released DAX target");
+    AssertInfo(size <= memory_.size() - written_,
+               "cannot exceed DAX target capacity");
+    if (size != 0) {
+        milvus::fastmem::FastMemcpy(memory_.data() + written_, data, size);
+    }
+    written_ += size;
+}
+
+char*
+DaxChunkTarget::release() {
+    released_ = true;
+    return reinterpret_cast<char*>(memory_.data());
+}
+
+size_t
+DaxChunkTarget::tell() {
+    return written_;
+}
+
+storage::MmapMemoryView
+DaxChunkTarget::memory() const {
+    return memory_;
+}
 }  // namespace milvus

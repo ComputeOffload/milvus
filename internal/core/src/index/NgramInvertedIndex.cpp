@@ -351,15 +351,23 @@ NgramInvertedIndex::Load(milvus::tracer::TraceContext ctx,
         GetValueFromConfig<milvus::proto::common::LoadPriority>(
             config, milvus::LOAD_PRIORITY)
             .value_or(milvus::proto::common::LoadPriority::HIGH);
-    disk_file_manager_->CacheNgramIndexToDisk(files_value, load_priority);
-    if (!(tantivy_index_exist(path_.c_str()))) {
-        ThrowInfo(ErrorCode::DataFormatBroken, "index not exist: {}", path_);
-    }
-
     auto load_in_mmap =
         GetValueFromConfig<bool>(config, ENABLE_MMAP).value_or(true);
-    wrapper_ = std::make_shared<TantivyIndexWrapper>(
-        path_.c_str(), load_in_mmap, milvus::index::SetBitsetSealed);
+    if (load_in_mmap && this->index_mmap_->IsDax()) {
+        disk_file_manager_->CacheIndexToDax(
+            files_value, path_, load_priority, this->index_mmap_);
+    } else {
+        disk_file_manager_->CacheNgramIndexToDisk(files_value, load_priority);
+        if (!(tantivy_index_exist(path_.c_str()))) {
+            ThrowInfo(ErrorCode::DataFormatBroken, "index not exist: {}", path_);
+        }
+    }
+
+    wrapper_ =
+        std::make_shared<TantivyIndexWrapper>(path_.c_str(),
+                                              load_in_mmap,
+                                              milvus::index::SetBitsetSealed,
+                                              this->index_mmap_);
 
     if (!load_in_mmap) {
         // the index is loaded in ram, so we can remove files in advance
@@ -368,6 +376,7 @@ NgramInvertedIndex::Load(milvus::tracer::TraceContext ctx,
 
     // This custom Load() does not go through InvertedIndexTantivy::Load().
     FinalizeSealed(/*release_null_offsets=*/true);
+    this->FinalizeLoadResourceUsage();
 
     LOG_INFO(
         "load ngram index done for field id:{} with dir:{}", field_id_, path_);

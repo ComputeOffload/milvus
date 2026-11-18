@@ -127,7 +127,8 @@ class TextMatchIndexHolder {
               if (mmap_enabled) {
                   auto bitmap_bytes = index_->ValidityBitmapByteSize();
                   return milvus::cachinglayer::ResourceUsage(
-                      bitmap_bytes, index_->ByteSize() - bitmap_bytes);
+                      bitmap_bytes, index_->ByteSize() - bitmap_bytes,
+                      index_->DaxByteSize());
               } else {
                   return milvus::cachinglayer::ResourceUsage(index_->ByteSize(),
                                                              0);

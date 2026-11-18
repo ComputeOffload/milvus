@@ -259,6 +259,7 @@ ScalarIndex<T>::LoadUnified(const Config& config, milvus::OpContext* op_ctx) {
                 packed_file, config, load_priority, cancellation_token)
                 .scheduleOn(
                     storage::ResolveAsyncLoadExecutor({}, load_priority)));
+        FinalizeLoadResourceUsage();
         return;
     }
 
@@ -287,6 +288,7 @@ ScalarIndex<T>::LoadUnified(const Config& config, milvus::OpContext* op_ctx) {
     }
 
     LoadEntries(*reader, config);
+    FinalizeLoadResourceUsage();
 
     LOG_INFO("LoadUnified completed for index type: {}", index_type_);
 }

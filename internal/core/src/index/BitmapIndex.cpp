@@ -46,6 +46,7 @@
 #include "query/Utils.h"
 
 #include "storage/FileWriter.h"
+#include "storage/IndexPayloadWriter.h"
 #include "storage/IndexEntryReader.h"
 #include "storage/IndexEntryWriter.h"
 namespace milvus {
@@ -143,7 +144,7 @@ template <typename T>
 void
 BitmapIndex<T>::UnmapIndexData() {
     if (mmap_data_ != nullptr && mmap_data_ != MAP_FAILED) {
-        if (munmap(mmap_data_, mmap_size_) != 0) {
+        if (this->index_mmap_->Unmap(mmap_data_, mmap_size_) != 0) {
             // Teardown path: report, never throw. (This used to be
             // AssertInfo(true, ...), which can never fire.)
             LOG_WARN("failed to unmap bitmap index, err={}", strerror(errno));
@@ -617,7 +618,30 @@ BitmapIndex<T>::MMapIndexData(const std::string& file_name,
                               size_t data_size,
                               size_t index_length,
                               milvus::proto::common::LoadPriority priority,
-                              bool rebuild_validity_from_postings) {
+                              bool rebuild_validity_from_postings,
+                              folly::CancellationToken token) {
+    if (this->index_mmap_->IsDax()) {
+        FrozenIndexData measured{std::span(data_ptr, data_size), index_length};
+        while (measured.remaining != 0) {
+            storage::ThrowIfCancelled(token, "Bitmap::MeasureDax");
+            BuildFrozenBatch(measured, false);
+        }
+        const auto bytes = measured.file_size;
+        measured = {};
+        auto cleanup = folly::makeGuard(
+            [&] { this->index_mmap_->RemovePayload(file_name); });
+        storage::IndexPayloadWriter writer(this->index_mmap_, file_name, bytes);
+        FrozenIndexData frozen{std::span(data_ptr, data_size), index_length};
+        while (frozen.remaining != 0) {
+            storage::ThrowIfCancelled(token, "Bitmap::WriteDax");
+            BuildFrozenBatch(frozen, rebuild_validity_from_postings);
+            writer.Write(frozen.buffer.data(), frozen.buffer.size());
+        }
+        writer.Finish();
+        storage::ThrowIfCancelled(token, "Bitmap::PublishDax");
+        MapFrozenIndex(file_name, frozen.file_size, frozen.offsets);
+        return;
+    }
     const auto parent = std::filesystem::path(file_name).parent_path();
     std::error_code error;
     std::filesystem::create_directories(parent, error);
@@ -688,16 +712,13 @@ void
 BitmapIndex<T>::MapFrozenIndex(const std::string& file_name,
                                size_t file_size,
                                const FrozenOffsets& bitmaps) {
-    auto file = File::Open(file_name, O_RDONLY);
-    mmap_data_ = static_cast<char*>(
-        mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, file.Descriptor(), 0));
+    mmap_data_ =
+        static_cast<char*>(this->index_mmap_->MapPath(file_name, file_size));
     if (mmap_data_ == MAP_FAILED) {
-        const auto mmap_errno = errno;
-        file.Close();
         ThrowInfo(ErrorCode::MmapError,
                   "failed to mmap frozen Bitmap index '{}': {}",
                   file_name,
-                  strerror(mmap_errno));
+                  strerror(errno));
     }
     mmap_size_ = file_size;
     is_mmap_ = true;
@@ -717,6 +738,16 @@ BitmapIndex<T>::MMapIndexDataAsync(const std::string& file_name,
                                    proto::common::LoadPriority priority,
                                    bool rebuild_validity_from_postings) {
     const auto token = co_await folly::coro::co_current_cancellation_token;
+    if (this->index_mmap_->IsDax()) {
+        MMapIndexData(file_name,
+                      data_ptr,
+                      data_size,
+                      index_length,
+                      priority,
+                      rebuild_validity_from_postings,
+                      token);
+        co_return nullptr;
+    }
     std::unique_ptr<storage::FileWriter> writer;
     std::unique_ptr<MmapFileRAII> cleanup;
     std::exception_ptr failure;
@@ -847,6 +878,7 @@ BitmapIndex<T>::LoadWithoutAssemble(const BinarySet& binary_set,
 
     is_built_ = true;
     ComputeByteSize();
+    this->FinalizeLoadResourceUsage();
 }
 
 template <typename T>
@@ -1628,7 +1660,10 @@ BitmapIndex<T>::PlanLoad(const storage::IndexEntryDirectory& directory,
         context->final_mmap_path =
             GetValueFromConfig<std::string>(config, MMAP_FILE_PATH).value();
         context->index_data_file = std::make_shared<storage::IndexFileTarget>(
-            context->final_mmap_path + ".raw.tmp_load", raw_data_size, false);
+            context->final_mmap_path + ".raw.tmp_load",
+            raw_data_size,
+            false,
+            this->index_mmap_);
         plan.entries.push_back(storage::EntryLoadPlan{
             BITMAP_INDEX_DATA,
             storage::FileEntryTarget{
@@ -1697,33 +1732,45 @@ BitmapIndex<T>::FinishLoadAsync(IndexLoadPlan& plan, const Config& config) {
                    "Bitmap raw mmap target is not prepared");
         auto raw_size = context->index_data_file->file_size;
         AssertInfo(raw_size > 0, "Bitmap raw mmap target must not be empty");
-        auto raw_file = File::Open(context->index_data_file->path, O_RDONLY);
-        auto* raw_map = mmap(nullptr,
-                             raw_size,
-                             PROT_READ,
-                             MAP_PRIVATE,
-                             raw_file.Descriptor(),
-                             0);
-        auto mmap_errno = errno;
-        if (raw_map == MAP_FAILED) {
-            ThrowInfo(ErrorCode::MmapError,
-                      "failed to mmap Bitmap raw staging file: {}",
-                      strerror(mmap_errno));
+        if (this->index_mmap_->IsDax()) {
+            auto raw =
+                this->index_mmap_->GetPayload(context->index_data_file->path);
+            context->final_file_cleanup = co_await MMapIndexDataAsync(
+                context->final_mmap_path,
+                raw.data(),
+                raw_size,
+                context->index_length,
+                context->priority,
+                context->rebuild_validity_from_postings);
+        } else {
+            auto raw_file =
+                File::Open(context->index_data_file->path, O_RDONLY);
+            auto* raw_map = mmap(nullptr,
+                                 raw_size,
+                                 PROT_READ,
+                                 MAP_PRIVATE,
+                                 raw_file.Descriptor(),
+                                 0);
+            auto mmap_errno = errno;
+            if (raw_map == MAP_FAILED) {
+                ThrowInfo(ErrorCode::MmapError,
+                          "failed to mmap Bitmap raw staging file: {}",
+                          strerror(mmap_errno));
+            }
+            auto raw_map_guard =
+                folly::makeGuard([&raw_file, raw_map, raw_size]() {
+                    munmap(raw_map, raw_size);
+                    EvictFilePageCache(raw_file.Descriptor());
+                });
+            (void)madvise(raw_map, raw_size, MADV_SEQUENTIAL);
+            context->final_file_cleanup = co_await MMapIndexDataAsync(
+                context->final_mmap_path,
+                static_cast<const uint8_t*>(raw_map),
+                raw_size,
+                context->index_length,
+                context->priority,
+                context->rebuild_validity_from_postings);
         }
-        auto raw_map_guard = folly::makeGuard([&raw_file, raw_map, raw_size]() {
-            munmap(raw_map, raw_size);
-            // Best-effort cache eviction after removing the mapping's references.
-            EvictFilePageCache(raw_file.Descriptor());
-        });
-        // Conversion scans the input once in order. Advice is best-effort.
-        (void)madvise(raw_map, raw_size, MADV_SEQUENTIAL);
-        context->final_file_cleanup = co_await MMapIndexDataAsync(
-            context->final_mmap_path,
-            static_cast<const uint8_t*>(raw_map),
-            raw_size,
-            context->index_length,
-            context->priority,
-            context->rebuild_validity_from_postings);
     } else {
         AssertInfo(context->index_data != nullptr,
                    "Bitmap raw memory target is null");
@@ -1800,55 +1847,74 @@ BitmapIndex<T>::LoadEntries(storage::IndexEntryReader& reader,
         AssertInfo(mmap_filepath.has_value(),
                    "mmap filepath is empty when load index");
 
-        // Stream entry to temp file, mmap as read buffer for MMapIndexData.
-        // MMapIndexData normally creates the parent directory, but we need
-        // the temp file in the same directory first, so ensure it exists here.
-        const auto parent =
-            std::filesystem::path(mmap_filepath.value()).parent_path();
-        std::error_code error;
-        std::filesystem::create_directories(parent, error);
-        if (error) {
-            ThrowInfo(ErrorCode::FileCreateFailed,
-                      "Failed to create index directory '{}': {}",
-                      parent.string(),
-                      error.message());
-        }
-        auto tmp_path = mmap_filepath.value() + ".tmp_load";
-        auto tmp_path_guard =
-            folly::makeGuard([&tmp_path]() { unlink(tmp_path.c_str()); });
-        {
-            auto fw = storage::FileWriter(
-                tmp_path, storage::io::GetPriorityFromLoadPriority(priority));
+        if (this->index_mmap_->IsDax()) {
+            const auto bytes = reader.GetEntrySize(BITMAP_INDEX_DATA);
+            auto raw = this->index_mmap_->Allocate(bytes);
+            size_t offset = 0;
             reader.ReadEntryStream(
-                BITMAP_INDEX_DATA,
-                [&](const uint8_t* d, size_t len) { fw.Write(d, len); });
-            fw.Finish();
-        }
-        auto tmp_size = std::filesystem::file_size(tmp_path);
-        auto tmp_file = File::Open(tmp_path, O_RDONLY);
-        auto* tmp_map = mmap(
-            NULL, tmp_size, PROT_READ, MAP_PRIVATE, tmp_file.Descriptor(), 0);
-        if (tmp_map == MAP_FAILED) {
-            ThrowInfo(ErrorCode::MmapError,
-                      "failed to mmap temp file: {}",
-                      strerror(errno));
-        }
-        // Declared after tmp_path_guard so LIFO unwinding runs munmap first,
-        // releasing the inode reference before unlink reclaims disk space.
-        auto tmp_map_guard = folly::makeGuard([&tmp_file, tmp_map, tmp_size]() {
-            munmap(tmp_map, tmp_size);
-            // Best-effort cache eviction after removing the mapping's references.
-            EvictFilePageCache(tmp_file.Descriptor());
-        });
+                BITMAP_INDEX_DATA, [&](const uint8_t* data, size_t size) {
+                    if (offset > bytes || size > bytes - offset)
+                        ThrowInfo(DataFormatBroken,
+                                  "bitmap input exceeds size");
+                    memcpy(raw.data() + offset, data, size);
+                    offset += size;
+                });
+            MMapIndexData(mmap_filepath.value(),
+                          raw.data(),
+                          bytes,
+                          index_length,
+                          priority,
+                          rebuild_validity_from_postings);
+        } else {
+            const auto parent =
+                std::filesystem::path(mmap_filepath.value()).parent_path();
+            std::error_code error;
+            std::filesystem::create_directories(parent, error);
+            if (error) {
+                ThrowInfo(ErrorCode::FileCreateFailed,
+                          "Failed to create index directory '{}': {}",
+                          parent.string(),
+                          error.message());
+            }
+            auto tmp_path = mmap_filepath.value() + ".tmp_load";
+            auto tmp_path_guard =
+                folly::makeGuard([&tmp_path]() { unlink(tmp_path.c_str()); });
+            {
+                auto fw = storage::FileWriter(
+                    tmp_path,
+                    storage::io::GetPriorityFromLoadPriority(priority));
+                reader.ReadEntryStream(
+                    BITMAP_INDEX_DATA,
+                    [&](const uint8_t* d, size_t len) { fw.Write(d, len); });
+                fw.Finish();
+            }
+            auto tmp_size = std::filesystem::file_size(tmp_path);
+            auto tmp_file = File::Open(tmp_path, O_RDONLY);
+            auto* tmp_map = mmap(NULL,
+                                 tmp_size,
+                                 PROT_READ,
+                                 MAP_PRIVATE,
+                                 tmp_file.Descriptor(),
+                                 0);
+            if (tmp_map == MAP_FAILED) {
+                ThrowInfo(ErrorCode::MmapError,
+                          "failed to mmap temp file: {}",
+                          strerror(errno));
+            }
+            auto tmp_map_guard =
+                folly::makeGuard([&tmp_file, tmp_map, tmp_size]() {
+                    munmap(tmp_map, tmp_size);
+                    EvictFilePageCache(tmp_file.Descriptor());
+                });
 
-        // Conversion scans the input once in order. Advice is best-effort.
-        (void)madvise(tmp_map, tmp_size, MADV_SEQUENTIAL);
-        MMapIndexData(mmap_filepath.value(),
-                      static_cast<const uint8_t*>(tmp_map),
-                      tmp_size,
-                      index_length,
-                      priority,
-                      rebuild_validity_from_postings);
+            (void)madvise(tmp_map, tmp_size, MADV_SEQUENTIAL);
+            MMapIndexData(mmap_filepath.value(),
+                          static_cast<const uint8_t*>(tmp_map),
+                          tmp_size,
+                          index_length,
+                          priority,
+                          rebuild_validity_from_postings);
+        }
     } else {
         // Stream entry to pre-allocated buffer, then deserialize
         auto data_size = reader.GetEntrySize(BITMAP_INDEX_DATA);

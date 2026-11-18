@@ -49,6 +49,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
+	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/internal/util/vecindexmgr"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -110,20 +111,23 @@ type requestResourceResult struct {
 type LoadResource struct {
 	MemorySize uint64
 	DiskSize   uint64
+	DaxSize    uint64
 }
 
 func (r *LoadResource) Add(resource LoadResource) {
 	r.MemorySize += resource.MemorySize
 	r.DiskSize += resource.DiskSize
+	r.DaxSize += resource.DaxSize
 }
 
 func (r *LoadResource) Sub(resource LoadResource) {
 	r.MemorySize -= resource.MemorySize
 	r.DiskSize -= resource.DiskSize
+	r.DaxSize -= resource.DaxSize
 }
 
 func (r *LoadResource) IsZero() bool {
-	return r.MemorySize == 0 && r.DiskSize == 0
+	return r.MemorySize == 0 && r.DiskSize == 0 && r.DaxSize == 0
 }
 
 type resourceEstimateFactor struct {
@@ -218,6 +222,9 @@ func (loader *segmentLoader) Load(ctx context.Context,
 	version int64,
 	segments ...*querypb.SegmentLoadInfo,
 ) ([]Segment, error) {
+	if err := initcore.CheckMmapHealth(); err != nil {
+		return nil, err
+	}
 	if len(segments) == 0 {
 		mlog.Info(context.TODO(), "no segment to load")
 		return nil, nil
@@ -379,11 +386,30 @@ func (loader *segmentLoader) Load(ctx context.Context,
 			}
 		}
 
-		if segment.Level() != datapb.SegmentLevel_L0 {
-			loader.manager.Segment.Put(ctx, segmentType, segment)
+		if err = ctx.Err(); err != nil {
+			return err
 		}
-		newSegments.GetAndRemove(segmentID)
-		loaded.Insert(segmentID, segment)
+		if segment.Level() != datapb.SegmentLevel_L0 {
+			if err = loader.manager.Segment.Put(ctx, segmentType, segment); err != nil {
+				return err
+			}
+			newSegments.GetAndRemove(segmentID)
+			loaded.Insert(segmentID, segment)
+		} else {
+			err = func() error {
+				release, err := initcore.AcquireMmapPublication()
+				if err != nil {
+					return err
+				}
+				defer release()
+				newSegments.GetAndRemove(segmentID)
+				loaded.Insert(segmentID, segment)
+				return nil
+			}()
+			if err != nil {
+				return err
+			}
+		}
 		loader.notifyLoadFinish(loadInfo)
 		if localSegment, ok := segment.(*LocalSegment); ok {
 			localSegment.compactLoadInfoForRuntime()
@@ -535,6 +561,7 @@ func (loader *segmentLoader) requestResource(ctx context.Context, infos ...*quer
 
 	result.Resource.MemorySize = loadingUsage.MemorySize
 	result.Resource.DiskSize = loadingUsage.DiskSize
+	result.Resource.DaxSize = loadingUsage.DaxSize
 	// result.LogicalResource.MemorySize = lmu
 	// result.LogicalResource.DiskSize = ldu
 
@@ -1083,6 +1110,9 @@ func (loader *segmentLoader) LoadSegment(ctx context.Context,
 	seg Segment,
 	loadInfo *querypb.SegmentLoadInfo,
 ) (err error) {
+	if err = initcore.CheckMmapHealth(); err != nil {
+		return err
+	}
 	segment, ok := seg.(*LocalSegment)
 	if !ok {
 		return merr.WrapErrParameterInvalid("LocalSegment", fmt.Sprintf("%T", seg))
@@ -1774,6 +1804,7 @@ func (loader *segmentLoader) estimateSegmentLoadingResourceUsage(ctx context.Con
 	maxSegmentSize := uint64(0)
 	predictMemUsage := uint64(0)
 	predictDiskUsage := uint64(0)
+	predictDaxUsage := uint64(0)
 	var predictGpuMemUsage []uint64
 	mmapFieldCount := 0
 	for _, loadInfo := range segmentLoadInfos {
@@ -1795,6 +1826,7 @@ func (loader *segmentLoader) estimateSegmentLoadingResourceUsage(ctx context.Con
 		)
 		mmapFieldCount += loadingUsage.MmapFieldCount
 		predictDiskUsage += loadingUsage.DiskSize
+		predictDaxUsage += loadingUsage.DaxSize
 		predictMemUsage += loadingUsage.MemorySize
 		predictGpuMemUsage = append(predictGpuMemUsage, loadingUsage.FieldGpuMemorySize...)
 		if loadingUsage.MemorySize > maxSegmentSize {
@@ -1805,6 +1837,7 @@ func (loader *segmentLoader) estimateSegmentLoadingResourceUsage(ctx context.Con
 	return &ResourceUsage{
 		MemorySize:         predictMemUsage,
 		DiskSize:           predictDiskUsage,
+		DaxSize:            predictDaxUsage,
 		MmapFieldCount:     mmapFieldCount,
 		FieldGpuMemorySize: predictGpuMemUsage,
 	}, maxSegmentSize, nil
@@ -1906,6 +1939,7 @@ func (loader *segmentLoader) checkLoadingResource(
 // current they are ignored, but we should consider them in the future
 func estimateLogicalResourceUsageOfSegment(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, multiplyFactor resourceEstimateFactor) (usage *ResourceUsage, err error) {
 	options := loadresource.DefaultSegmentFinalEstimateOptions()
+	options.DaxMmap = paramtable.Get().QueryNodeCfg.MmapBackend.GetValue() == "dax"
 	options.DeltaDataExpansionFactor = multiplyFactor.deltaDataExpansionFactor
 	options.JSONKeyStatsExpansionFactor = multiplyFactor.jsonKeyStatsExpansionFactor
 	options.TextIndexExpansionFactor = multiplyFactor.textIndexExpansionFactor
@@ -1931,6 +1965,7 @@ func estimateLogicalResourceUsageOfSegment(schema *schemapb.CollectionSchema, lo
 	return &ResourceUsage{
 		MemorySize: estimate.MemoryBytes,
 		DiskSize:   estimate.DiskBytes,
+		DaxSize:    estimate.DaxBytes,
 	}, nil
 }
 
@@ -1941,6 +1976,7 @@ func estimateLogicalResourceUsageOfSegment(schema *schemapb.CollectionSchema, lo
 //   - when tiered eviction is disabled, the result is the max resource usage of both the segment evictable and inevictable part
 func estimateLoadingResourceUsageOfSegment(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, multiplyFactor resourceEstimateFactor) (usage *ResourceUsage, err error) {
 	options := loadresource.DefaultSegmentLoadingEstimateOptions()
+	options.DaxMmap = paramtable.Get().QueryNodeCfg.MmapBackend.GetValue() == "dax"
 	options.DeltaDataExpansionFactor = multiplyFactor.deltaDataExpansionFactor
 	options.JSONKeyStatsExpansionFactor = multiplyFactor.jsonKeyStatsExpansionFactor
 	options.TextIndexExpansionFactor = multiplyFactor.textIndexExpansionFactor
@@ -1962,6 +1998,7 @@ func estimateLoadingResourceUsageOfSegment(schema *schemapb.CollectionSchema, lo
 	return &ResourceUsage{
 		MemorySize:         estimate.MemoryBytes,
 		DiskSize:           estimate.DiskBytes,
+		DaxSize:            estimate.DaxBytes,
 		MmapFieldCount:     estimate.MmapFieldCount,
 		FieldGpuMemorySize: estimate.FieldGPUMemoryBytes,
 	}, nil
@@ -2005,6 +2042,9 @@ func prepareIndexLoadParams(indexInfos []*querypb.FieldIndexInfo) error {
 func (loader *segmentLoader) ReopenSegments(ctx context.Context,
 	loadInfos []*querypb.SegmentLoadInfo,
 ) error {
+	if err := initcore.CheckMmapHealth(); err != nil {
+		return err
+	}
 	// Filter out LOADING segments only
 	// use None to avoid loaded check
 	infos := loader.prepare(ctx, commonpb.SegmentState_SegmentStateNone, loadInfos...)

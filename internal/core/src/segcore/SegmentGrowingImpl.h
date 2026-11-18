@@ -181,6 +181,12 @@ class SegmentGrowingImpl : public SegmentGrowing {
     FillAbsentFields();
 
  private:
+    friend class DaxSegmentPublicationTestPeer;
+    std::shared_ptr<cachinglayer::PublicationGate> publication_gate_;
+    // Only committed rows are visible to queries.
+    void
+    PublishRows(int64_t begin, int64_t end);
+
     // Build geometry cache for inserted data. reserved_offset is the batch's
     // reserved absolute segment offset: cache rows are written at absolute
     // offsets so a retried batch overwrites its own slots instead of
@@ -422,7 +428,9 @@ class SegmentGrowingImpl : public SegmentGrowing {
                                 IndexMetaPtr indexMeta,
                                 const SegcoreConfig& segcore_config,
                                 int64_t segment_id)
-        : mmap_descriptor_(storage::MmapManager::GetInstance()
+        : publication_gate_(
+              storage::MmapManager::GetInstance().GetPublicationGate()),
+          mmap_descriptor_(storage::MmapManager::GetInstance()
                                .GetMmapChunkManager()
                                ->Register()),
           segcore_config_(segcore_config),

@@ -6,6 +6,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <vector>
 #include <type_traits>
 
@@ -13,6 +14,7 @@
 #include "tantivy-error.h"
 #include "common/Json.h"
 #include "tantivy-binding.h"
+#include "tantivy-mmap.h"
 #include "rust-binding.h"
 #include "rust-array.h"
 #include "rust-hashmap.h"
@@ -67,6 +69,10 @@ struct TantivyIndexWrapper {
         reader_ = other.reader_;
         finished_ = other.finished_;
         path_ = other.path_;
+        mmap_storage_ = std::move(other.mmap_storage_);
+        mmap_provider_ = std::move(other.mmap_provider_);
+        if (mmap_storage_ && mmap_storage_->IsDax())
+            load_in_mmap_ = other.load_in_mmap_;
         other.writer_ = nullptr;
         other.reader_ = nullptr;
         other.finished_ = false;
@@ -80,6 +86,10 @@ struct TantivyIndexWrapper {
             writer_ = other.writer_;
             reader_ = other.reader_;
             path_ = other.path_;
+            mmap_storage_ = std::move(other.mmap_storage_);
+            mmap_provider_ = std::move(other.mmap_provider_);
+            if (mmap_storage_ && mmap_storage_->IsDax())
+                load_in_mmap_ = other.load_in_mmap_;
             finished_ = other.finished_;
             other.writer_ = nullptr;
             other.reader_ = nullptr;
@@ -124,15 +134,18 @@ struct TantivyIndexWrapper {
     }
 
     // load index. create index reader.
-    explicit TantivyIndexWrapper(const char* path,
-                                 bool load_in_mmap,
-                                 SetBitsetFn set_bitset)
-        : path_(path), load_in_mmap_(load_in_mmap) {
-        assert(tantivy_index_exist(path));
-        auto res = RustResultWrapper(
-            tantivy_load_index(path, load_in_mmap_, set_bitset));
-        AssertTantivyOk(res, "failed to load index: {}", res.result_->error);
-        reader_ = res.result_->value.ptr._0;
+    explicit TantivyIndexWrapper(
+        const char* path,
+        bool load_in_mmap,
+        SetBitsetFn set_bitset,
+        std::shared_ptr<storage::IndexMmapStorage> storage =
+            std::make_shared<storage::IndexMmapStorage>())
+        : path_(path),
+          load_in_mmap_(load_in_mmap),
+          mmap_storage_(std::move(storage)) {
+        if (!(load_in_mmap_ && mmap_storage_->IsDax()))
+            assert(tantivy_index_exist(path));
+        OpenReader(set_bitset);
     }
 
     // create index writer for text type with tokenizer.
@@ -222,12 +235,9 @@ struct TantivyIndexWrapper {
                             res.result_->error);
             reader_ = res.result_->value.ptr._0;
         } else if (!path_.empty()) {
-            assert(tantivy_index_exist(path_.c_str()));
-            auto res = RustResultWrapper(
-                tantivy_load_index(path_.c_str(), load_in_mmap_, set_bitset));
-            AssertTantivyOk(
-                res, "failed to load index: {}", res.result_->error);
-            reader_ = res.result_->value.ptr._0;
+            if (!(load_in_mmap_ && mmap_storage_ && mmap_storage_->IsDax()))
+                assert(tantivy_index_exist(path_.c_str()));
+            OpenReader(set_bitset);
         }
     }
 
@@ -681,6 +691,8 @@ struct TantivyIndexWrapper {
     reload() {
         if (reader_ != nullptr) {
             auto res = RustResultWrapper(tantivy_reload_index(reader_));
+            if (mmap_provider_)
+                mmap_provider_->RethrowFailure();
             AssertTantivyOk(
                 res, "failed to reload index: {}", res.result_->error);
         }
@@ -699,6 +711,11 @@ struct TantivyIndexWrapper {
         AssertTantivyOk(
             res, "failed to get index size bytes: {}", res.result_->error);
         return res.result_->value.u64._0;
+    }
+
+    uint64_t
+    dax_size_bytes() const {
+        return mmap_storage_ ? mmap_storage_->DaxBytes() : 0;
     }
 
  public:
@@ -1570,11 +1587,40 @@ struct TantivyIndexWrapper {
     }
 
  private:
+    void
+    OpenReader(SetBitsetFn set_bitset) {
+        if (!(load_in_mmap_ && mmap_storage_ && mmap_storage_->IsDax())) {
+            auto res = RustResultWrapper(
+                tantivy_load_index(path_.c_str(), load_in_mmap_, set_bitset));
+            AssertTantivyOk(res, "failed to load index: {}", res.result_->error);
+            reader_ = res.result_->value.ptr._0;
+            return;
+        }
+        auto provider = std::make_shared<TantivyMmapProvider>(mmap_storage_);
+        auto res = RustResultWrapper(tantivy_load_index_external(
+            path_.c_str(),
+            set_bitset,
+            TantivyMmapProvider::TransferContext(provider)));
+        // Own the reader before rethrowing a callback failure;
+        // RustResultWrapper does not free the returned reader.
+        std::unique_ptr<void, decltype(&tantivy_free_index_reader)> new_reader(
+            res.result_->success ? res.result_->value.ptr._0 : nullptr,
+            tantivy_free_index_reader);
+        provider->RethrowFailure();
+        AssertTantivyOk(res, "failed to load index: {}", res.result_->error);
+        if (reader_)
+            tantivy_free_index_reader(reader_);
+        reader_ = new_reader.release();
+        mmap_provider_ = std::move(provider);
+    }
+
     bool finished_ = false;
     IndexWriter writer_ = nullptr;
     IndexReader reader_ = nullptr;
     std::string path_;
     bool load_in_mmap_ = true;
     std::string analyzer_extra_info_ = "";
+    std::shared_ptr<storage::IndexMmapStorage> mmap_storage_;
+    std::shared_ptr<TantivyMmapProvider> mmap_provider_;
 };
 }  // namespace milvus::tantivy

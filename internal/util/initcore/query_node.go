@@ -45,15 +45,17 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-var initQueryNodeOnce sync.Once
+var (
+	initQueryNodeOnce sync.Once
+	initQueryNodeErr  error
+)
 
-// InitQueryNode initializes query node once.
+// InitQueryNode initializes the query runtime once per process.
 func InitQueryNode(ctx context.Context) error {
-	var err error
 	initQueryNodeOnce.Do(func() {
-		err = doInitQueryNodeOnce(ctx)
+		initQueryNodeErr = doInitQueryNodeOnce(ctx)
 	})
-	return err
+	return initQueryNodeErr
 }
 
 // doInitQueryNodeOnce initializes query node once.

@@ -76,16 +76,20 @@ class BsonInvertedIndex {
 
     cachinglayer::ResourceUsage
     CellByteSize() const {
-        return load_in_mmap_ ? cachinglayer::ResourceUsage(
-                                   0, wrapper_->index_size_bytes())
-                             : cachinglayer::ResourceUsage(
-                                   wrapper_->index_size_bytes(), 0);
+        return load_in_mmap_
+                   ? cachinglayer::ResourceUsage(
+                         0,
+                         dax_load_ ? 0 : wrapper_->index_size_bytes(),
+                         wrapper_->dax_size_bytes())
+                   : cachinglayer::ResourceUsage(wrapper_->index_size_bytes(),
+                                                 0);
     }
 
  private:
     std::string path_;
     bool is_load_;
     bool load_in_mmap_{false};
+    bool dax_load_{false};
     // json field id that this inverted index belongs to
     int64_t field_id_;
     int64_t tantivy_index_version_;

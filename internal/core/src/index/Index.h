@@ -17,6 +17,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <boost/dynamic_bitset.hpp>
 #include "cachinglayer/CacheSlot.h"
 #include "common/FieldData.h"
@@ -31,6 +32,7 @@
 #include "common/Types.h"
 #include "index/Meta.h"
 #include "index/IndexStats.h"
+#include "storage/IndexMmapStorage.h"
 
 namespace milvus::index {
 
@@ -38,6 +40,13 @@ class IndexBase {
  public:
     IndexBase() = default;
     virtual ~IndexBase() = default;
+
+    void
+    SetMmapStorage(std::shared_ptr<storage::IndexMmapStorage> storage) {
+        AssertInfo(storage != nullptr && !index_mmap_->HasMapped(),
+                   "index mmap backend can only be set before loading");
+        index_mmap_ = std::move(storage);
+    }
 
     virtual BinarySet
     Serialize(const Config& config) = 0;
@@ -116,12 +125,37 @@ class IndexBase {
     // TODO: how to get the cell byte size?
     virtual cachinglayer::ResourceUsage
     CellByteSize() const {
-        return cell_size_;
+        auto result = cell_size_;
+        result.dax_bytes = static_cast<int64_t>(index_mmap_->DaxBytes());
+        return result;
+    }
+
+    int64_t
+    DaxByteSize() const {
+        return static_cast<int64_t>(index_mmap_->DaxBytes());
     }
 
     virtual void
     SetCellSize(cachinglayer::ResourceUsage cell_size) {
         cell_size_ = cell_size;
+    }
+
+    void
+    SetCellMemorySize(int64_t bytes) {
+        cell_size_.memory_bytes = bytes;
+    }
+
+    void
+    SetLoadResourceUsage(cachinglayer::ResourceUsage usage,
+                         int64_t file_bytes_if_retained) {
+        file_bytes_if_retained_ = file_bytes_if_retained;
+        SetCellSize(usage);
+    }
+
+    // Zero is a valid size for a loaded empty index.
+    bool
+    HasCellByteSize() const {
+        return file_bytes_if_retained_.has_value();
     }
 
     // Returns the memory usage in bytes that scales with data size (O(n)).
@@ -148,15 +182,28 @@ class IndexBase {
     }
 
  protected:
+    void
+    SetLoadedFileBytes(int64_t bytes) {
+        cell_size_.file_bytes = bytes;
+    }
+
+    int64_t
+    RetainedFileBytesEstimate() const {
+        return file_bytes_if_retained_.value_or(cell_size_.file_bytes);
+    }
+
     explicit IndexBase(IndexType index_type)
         : index_type_(std::move(index_type)) {
     }
 
     IndexType index_type_ = "";
     cachinglayer::ResourceUsage cell_size_ = {0, 0};
+    std::optional<int64_t> file_bytes_if_retained_;
     mutable int64_t cached_byte_size_ = 0;
 
     std::unique_ptr<MmapFileRAII> mmap_file_raii_;
+    std::shared_ptr<storage::IndexMmapStorage> index_mmap_ =
+        std::make_shared<storage::IndexMmapStorage>();
 };
 
 using IndexBasePtr = std::unique_ptr<IndexBase>;

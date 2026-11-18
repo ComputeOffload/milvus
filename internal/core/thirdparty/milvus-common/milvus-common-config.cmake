@@ -1,0 +1,6 @@
+if(NOT TARGET milvus-common::milvus-common)
+    message(FATAL_ERROR "Build the pinned milvus-common target before its consumers")
+endif()
+get_target_property(milvus-common_INCLUDE_DIRS milvus-common INTERFACE_INCLUDE_DIRECTORIES)
+set(milvus-common_LIBRARIES milvus-common::milvus-common)
+set(milvus-common_FOUND TRUE)

@@ -13,7 +13,9 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+#include "storage/MmapResourceUsage.h"
 #include "segcore/storagev2translator/GroupChunkTranslator.h"
+#include "storage/MmapManager.h"
 #include "segcore/default_fs.h"
 
 #include <assert.h>
@@ -103,7 +105,7 @@ GroupChunkTranslator::GroupChunkTranslator(
       insert_files_(std::move(insert_files)),
       row_group_meta_list_(std::move(row_group_meta_list)),
       meta_(num_fields,
-            use_mmap ? milvus::cachinglayer::StorageType::DISK
+            use_mmap ? milvus::storage::MmapStorageType()
                      : milvus::cachinglayer::StorageType::MEMORY,
             milvus::cachinglayer::CellIdMappingMode::IDENTICAL,
             milvus::segcore::getCellDataType(
@@ -142,6 +144,8 @@ GroupChunkTranslator::GroupChunkTranslator(
                                    })),
       writeback_mode_(writeback_mode),
       load_priority_(load_priority) {
+    meta_.publication_gate =
+        storage::MmapManager::GetInstance().GetPublicationGate();
     // Build prefix sum for O(1) lookup in get_cid_from_file_and_row_group_index
     file_row_group_prefix_sum_.reserve(row_group_meta_list_.size() + 1);
     file_row_group_prefix_sum_.push_back(
@@ -252,7 +256,7 @@ GroupChunkTranslator::GroupChunkTranslator(
             milvus::cachinglayer::LoadingOverheadConfig{
                 milvus::cachinglayer::LoadingOverheadGroupBinding{
                     std::move(memory_group), max_memory_runtime_unit},
-                use_mmap_
+                use_mmap_ && !milvus::storage::UsesDaxMmap()
                     ? std::make_optional(
                           milvus::cachinglayer::LoadingOverheadGroupBinding{
                               milvus::storage::LoadFileOverheadController::
@@ -285,7 +289,8 @@ GroupChunkTranslator::estimated_byte_size_of_cell(
     auto overhead_sz = loading_overhead_bytes(cell_sz);
 
     if (use_mmap_) {
-        return {{0, cell_sz}, {overhead_sz, cell_sz}};
+        return {milvus::storage::MmapPayloadUsage(cell_sz),
+                {overhead_sz, milvus::storage::UsesDaxMmap() ? 0 : cell_sz}};
     } else {
         return {{cell_sz, 0}, {overhead_sz, 0}};
     }
@@ -448,6 +453,7 @@ GroupChunkTranslator::get_cells(milvus::OpContext* ctx,
         cells.emplace_back(cid, std::move(it->second));
     }
 
+    storage::MmapManager::GetInstance().CheckHealthy();
     return cells;
 }
 
@@ -513,6 +519,16 @@ GroupChunkTranslator::load_group_chunk(
     if (!use_mmap_) {
         chunks = create_group_chunk(
             field_ids, field_metas, array_vecs, mmap_populate_);
+    } else if (auto allocator =
+                   storage::MmapManager::GetInstance().GetDaxAllocator()) {
+        chunks = create_group_chunk(field_ids,
+                                    field_metas,
+                                    array_vecs,
+                                    false,
+                                    "",
+                                    load_priority_,
+                                    writeback_mode_,
+                                    allocator);
     } else {
         // Use a unique generation suffix to avoid file path collision when a
         // column group is replaced.  Without this, the new FileWriter would

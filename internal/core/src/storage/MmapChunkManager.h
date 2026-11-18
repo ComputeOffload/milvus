@@ -26,6 +26,8 @@
 #include <vector>
 
 namespace milvus::storage {
+class DaxRegionManager;
+struct DaxChunkState;
 struct MmapChunkDescriptor {
  public:
     using ID = uint64_t;
@@ -37,6 +39,7 @@ struct MmapChunkDescriptor {
     friend class
         MmapChunkManager;  // only MmapChunkManager can create MmapChunkDescriptor
     const size_t key_id_;
+    std::shared_ptr<DaxChunkState> dax_state_;
 
  protected:
     ID
@@ -176,6 +179,7 @@ class MmapChunkManager {
     explicit MmapChunkManager(std::string root_path,
                               const uint64_t disk_limit,
                               const uint64_t file_size);
+    explicit MmapChunkManager(std::shared_ptr<DaxRegionManager> allocator);
     ~MmapChunkManager();
     MmapChunkDescriptorPtr
     Register();
@@ -197,6 +201,8 @@ class MmapChunkManager {
     std::unique_ptr<MmapBlocksHandler> blocks_handler_ = nullptr;
     std::string mmap_file_prefix_;
     std::atomic<uint64_t> descriptor_counter_;
+    std::shared_ptr<DaxRegionManager> dax_allocator_;
+    std::shared_ptr<const uint8_t> dax_identity_;
 };
 using MmapChunkManagerPtr = std::shared_ptr<MmapChunkManager>;
 }  // namespace milvus::storage

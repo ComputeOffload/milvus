@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "index/KnowhereMmapProvider.h"
 #include "index/VectorMemIndex.h"
 
 #include <assert.h>
@@ -23,6 +24,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <folly/ScopeGuard.h>
 #include <filesystem>
 #include <initializer_list>
 #include <iosfwd>
@@ -74,6 +76,7 @@
 #include "prometheus/histogram.h"
 #include "storage/DataCodec.h"
 #include "storage/FileWriter.h"
+#include "storage/IndexPayloadWriter.h"
 #include "storage/MemFileManagerImpl.h"
 #include "storage/ThreadPools.h"
 
@@ -962,23 +965,84 @@ VectorMemIndex<T>::GetSparseVector(const DatasetPtr dataset) const {
 template <typename T>
 void
 VectorMemIndex<T>::LoadFromFile(const Config& config) {
+    auto payload_cleanup =
+        folly::makeGuard([&] { index_mmap_->ClearPayloads(); });
     auto local_filepath =
         GetValueFromConfig<std::string>(config, MMAP_FILE_PATH);
     AssertInfo(local_filepath.has_value(),
                "mmap filepath is empty when load index");
 
-    std::filesystem::create_directories(
-        std::filesystem::path(local_filepath.value()).parent_path());
+    if (!index_mmap_->IsDax())
+        std::filesystem::create_directories(
+            std::filesystem::path(local_filepath.value()).parent_path());
 
     auto load_priority =
         GetValueFromConfig<milvus::proto::common::LoadPriority>(
             config, milvus::LOAD_PRIORITY)
             .value_or(milvus::proto::common::LoadPriority::HIGH);
+    // Legacy object sizes are only known after decoding.
+    std::map<std::string, size_t> payload_sizes;
+    auto output_key = [](const std::string& name) {
+        return (name == knowhere::meta::EMB_LIST_META ||
+                name == knowhere::meta::EMB_LIST_RAW_INDEX)
+                   ? name
+                   : std::string();
+    };
+    if (index_mmap_->IsDax()) {
+        auto files =
+            GetValueFromConfig<std::vector<std::string>>(config, INDEX_FILES);
+        AssertInfo(files.has_value(), "index files are required");
+        std::set<std::string> remaining(files->begin(), files->end());
+        auto add_size = [&](const std::string& name, size_t size) {
+            if (name == VALID_DATA_COUNT_KEY || name == VALID_DATA_KEY ||
+                name == EMPTY_EMB_LIST_OFFSET_KEY)
+                return;
+            auto& total = payload_sizes[output_key(name)];
+            if (size > std::numeric_limits<size_t>::max() - total) {
+                ThrowInfo(DataFormatBroken,
+                          "vector index payload size overflow");
+            }
+            total += size;
+        };
+        for (const auto& path : *files) {
+            if (std::filesystem::path(path).filename() != INDEX_FILE_SLICE_META)
+                continue;
+            auto codecs =
+                file_manager_->LoadIndexToMemory({path}, load_priority);
+            const auto& codec = codecs.at(INDEX_FILE_SLICE_META);
+            auto meta = Config::parse(
+                std::string(reinterpret_cast<const char*>(codec->PayloadData()),
+                            codec->PayloadSize()));
+            const auto prefix = path.substr(0, path.find_last_of('/') + 1);
+            remaining.erase(path);
+            for (const auto& item : meta[META]) {
+                const std::string name = item[NAME];
+                const int64_t size = item[TOTAL_LEN];
+                const int slices = item[SLICE_NUM];
+                if (size < 0 || slices < 0)
+                    ThrowInfo(DataFormatBroken,
+                              "invalid vector slice metadata");
+                add_size(name, static_cast<size_t>(size));
+                for (int i = 0; i < slices; ++i)
+                    remaining.erase(prefix + GenSlicedFileName(name, i));
+            }
+        }
+        for (const auto& path : remaining) {
+            auto codecs =
+                file_manager_->LoadIndexToMemory({path}, load_priority);
+            for (const auto& [name, codec] : codecs)
+                add_size(name, codec->PayloadSize());
+        }
+    }
+    auto payload_size = [&](const std::string& key) {
+        return index_mmap_->IsDax() ? payload_sizes[key]
+                                    : std::numeric_limits<size_t>::max();
+    };
     auto is_embedding_list = (elem_type_ != DataType::NONE);
-    std::unique_ptr<storage::FileWriter> embedding_list_meta_writer_ptr =
-        nullptr;
-    std::unique_ptr<storage::FileWriter> embedding_list_raw_index_writer_ptr =
-        nullptr;
+    std::unique_ptr<storage::IndexPayloadWriter>
+        embedding_list_meta_writer_ptr = nullptr;
+    std::unique_ptr<storage::IndexPayloadWriter>
+        embedding_list_raw_index_writer_ptr = nullptr;
     auto embedding_list_meta_path =
         GetValueFromConfig<std::string>(config, EMB_LIST_META_PATH);
     auto embedding_list_raw_index_path =
@@ -986,23 +1050,32 @@ VectorMemIndex<T>::LoadFromFile(const Config& config) {
     if (is_embedding_list) {
         AssertInfo(embedding_list_meta_path.has_value(),
                    "emb list meta mmap filepath is empty when load index");
-        std::filesystem::create_directories(
-            std::filesystem::path(embedding_list_meta_path.value())
-                .parent_path());
-        embedding_list_meta_writer_ptr = std::make_unique<storage::FileWriter>(
-            embedding_list_meta_path.value());
-        if (embedding_list_raw_index_path.has_value()) {
+        if (!index_mmap_->IsDax())
             std::filesystem::create_directories(
-                std::filesystem::path(embedding_list_raw_index_path.value())
+                std::filesystem::path(embedding_list_meta_path.value())
                     .parent_path());
+        embedding_list_meta_writer_ptr =
+            std::make_unique<storage::IndexPayloadWriter>(
+                index_mmap_,
+                embedding_list_meta_path.value(),
+                payload_size(knowhere::meta::EMB_LIST_META));
+        if (embedding_list_raw_index_path.has_value()) {
+            if (!index_mmap_->IsDax())
+                std::filesystem::create_directories(
+                    std::filesystem::path(embedding_list_raw_index_path.value())
+                        .parent_path());
             embedding_list_raw_index_writer_ptr =
-                std::make_unique<storage::FileWriter>(
-                    embedding_list_raw_index_path.value());
+                std::make_unique<storage::IndexPayloadWriter>(
+                    index_mmap_,
+                    embedding_list_raw_index_path.value(),
+                    payload_size(knowhere::meta::EMB_LIST_RAW_INDEX));
         }
     }
 
-    auto file_writer = storage::FileWriter(
+    auto file_writer = storage::IndexPayloadWriter(
+        index_mmap_,
         local_filepath.value(),
+        payload_size(""),
         storage::io::GetPriorityFromLoadPriority(load_priority));
 
     auto index_files =
@@ -1179,6 +1252,7 @@ VectorMemIndex<T>::LoadFromFile(const Config& config) {
                 embedding_list_raw_index_path.value();
         }
     }
+    auto provider = MakeKnowhereMmapProvider(index_mmap_);
     auto restore_id_map = [&]() -> RestoredIdMap {
         if (!valid_data_count_codec && !valid_data_codec) {
             return {};
@@ -1194,7 +1268,8 @@ VectorMemIndex<T>::LoadFromFile(const Config& config) {
             &conf,
             std::filesystem::path(local_filepath.value())
                 .parent_path()
-                .string());
+                .string(),
+            provider);
     };
     const auto restored_id_map = restore_id_map();
 
@@ -1202,7 +1277,10 @@ VectorMemIndex<T>::LoadFromFile(const Config& config) {
     std::chrono::duration<double> deserialize_duration{};
     if (wrote_index_data) {
         LOG_INFO("load index into Knowhere...");
-        auto stat = index_.DeserializeFromFile(local_filepath.value(), conf);
+        auto stat =
+            index_.DeserializeFromFile(local_filepath.value(), conf, provider);
+        if (provider)
+            provider->RethrowFailure();
         deserialize_duration =
             std::chrono::system_clock::now() - start_deserialize;
         if (stat != knowhere::Status::success) {
@@ -1241,8 +1319,10 @@ VectorMemIndex<T>::LoadFromFile(const Config& config) {
             deserialize_duration)
             .count());
 
-    this->mmap_file_raii_ =
-        std::make_unique<MmapFileRAII>(local_filepath.value());
+    this->mmap_file_raii_ = std::make_unique<MmapFileRAII>(
+        local_filepath.value(), !index_mmap_->IsDax());
+    if (index_mmap_->IsDax())
+        SetLoadedFileBytes(0);
     LOG_INFO(
         "load vector index done, mmap_file_path:{}, download_duration:{}, "
         "write_files_duration:{}, deserialize_duration:{}",

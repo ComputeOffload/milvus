@@ -118,6 +118,36 @@ SetArrowFileSystemChunkManagerEnabled(bool enable) {
 }
 
 CStatus
+CheckMmapHealth() {
+    try {
+        milvus::storage::MmapManager::GetInstance().CheckHealthy();
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+CStatus
+AcquireMmapPublication(void** lease) {
+    *lease = nullptr;
+    try {
+        auto& manager = milvus::storage::MmapManager::GetInstance();
+        manager.CheckHealthy();
+        auto gate = manager.GetPublicationGate();
+        if (gate) {
+            *lease = new milvus::cachinglayer::PublicationGate::Lease(
+                gate->AcquireLease());
+        }
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+void
+ReleaseMmapPublication(void* lease) {
+    delete static_cast<milvus::cachinglayer::PublicationGate::Lease*>(lease);
+}
+
+CStatus
 InitMmapManager(CMmapConfig c_mmap_config) {
     try {
         milvus::storage::MmapConfig mmap_config;
@@ -141,6 +171,12 @@ InitMmapManager(CMmapConfig c_mmap_config) {
             c_mmap_config.json_stats_enable_mmap;
         mmap_config.json_stats_mmap_path =
             std::string(c_mmap_config.json_stats_mmap_path);
+        if (c_mmap_config.backend != nullptr) {
+            mmap_config.backend = c_mmap_config.backend;
+        }
+        if (c_mmap_config.dax_path != nullptr) {
+            mmap_config.dax_path = c_mmap_config.dax_path;
+        }
         milvus::storage::MmapManager::GetInstance().Init(mmap_config);
         return milvus::SuccessCStatus();
     }

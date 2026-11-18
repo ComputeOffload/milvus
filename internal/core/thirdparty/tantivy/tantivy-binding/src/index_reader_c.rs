@@ -14,6 +14,30 @@ pub(crate) type SetBitsetFn = extern "C" fn(*mut c_void, *const u32, usize);
 pub(crate) type RegexMatchFn = extern "C" fn(*mut c_void, *const u8, usize) -> bool;
 
 #[no_mangle]
+pub extern "C" fn tantivy_load_index_external(
+    path: *const c_char,
+    set_bitset: SetBitsetFn,
+    provider: crate::external_directory::ExternalMappingProvider,
+) -> RustResult {
+    let path_str = cstr_to_str!(path);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        || -> crate::error::Result<IndexReaderWrapper> {
+            let directory = crate::external_directory::ExternalDirectory::open(
+                std::path::Path::new(path_str),
+                provider,
+            )?;
+            let index = tantivy::Index::open(directory)?;
+            IndexReaderWrapper::from_index(std::sync::Arc::new(index), set_bitset)
+        },
+    ));
+    match result {
+        Ok(Ok(reader)) => RustResult::from_ptr(create_binding(reader)),
+        Ok(Err(error)) => RustResult::from_binding_error(&error),
+        Err(_) => RustResult::from_error("panic while opening external index".to_owned()),
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn tantivy_load_index(
     path: *const c_char,
     load_in_mmap: bool,

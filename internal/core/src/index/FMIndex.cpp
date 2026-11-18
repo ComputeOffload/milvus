@@ -41,6 +41,7 @@
 #include "log/Log.h"
 #include "storage/DiskFileManagerImpl.h"
 #include "storage/FileWriter.h"
+#include "storage/IndexPayloadWriter.h"
 #include "storage/IndexEntryReader.h"
 #include "storage/IndexEntryWriter.h"
 #include "storage/MemFileManagerImpl.h"
@@ -284,8 +285,7 @@ void
 FMIndex::RefreshResidentSize() {
     ComputeByteSize();
     if (mmap_data_ != nullptr && mmap_data_ != MAP_FAILED) {
-        const auto estimated_cell = CellByteSize();
-        SetCellSize({ByteSize(), estimated_cell.file_bytes});
+        SetCellMemorySize(ByteSize());
     }
 }
 
@@ -650,22 +650,31 @@ FMIndex::LoadEntries(storage::IndexEntryReader& reader, const Config& config) {
             disk_file_manager_->AcquireLocalDirWriteLease(local_prefix);
         mmap_filepath_ =
             local_prefix + std::string("/") + FMINDEX_BLOB_FILE_NAME;
-        CreateParentDirectories(mmap_filepath_);
+        if (!index_mmap_->IsDax())
+            CreateParentDirectories(mmap_filepath_);
         // Until mmap succeeds (below), the destructor does NOT own the staged
         // file, so remove it on any early throw — ReadEntryStream / FileWriter
         // Write/Finish / a failed mmap() — instead of leaking it. Dismissed once
         // the mapping succeeds, after which the destructor unmaps and unlinks.
         bool mmap_committed = false;
         auto stage_guard = folly::makeGuard([&]() {
-            if (!mmap_committed) {
+            if (!mmap_committed && !index_mmap_->IsDax()) {
                 std::error_code ec;
                 std::filesystem::remove(mmap_filepath_, ec);
             }
         });
+        const auto expected_blob_size =
+            reader.GetEntrySize(FMINDEX_BLOB_FILE_NAME);
+        if (expected_blob_size >
+            std::numeric_limits<size_t>::max() - kFMIndexMmapPadding) {
+            ThrowInfo(DataFormatBroken, "FM index load size overflow");
+        }
         size_t blob_size = 0;
         {
-            auto file_writer = storage::FileWriter(
+            auto file_writer = storage::IndexPayloadWriter(
+                index_mmap_,
                 mmap_filepath_,
+                expected_blob_size + kFMIndexMmapPadding,
                 storage::io::GetPriorityFromLoadPriority(load_priority));
             reader.ReadEntryStream(FMINDEX_BLOB_FILE_NAME,
                                    [&](const uint8_t* data, size_t len) {
@@ -683,16 +692,8 @@ FMIndex::LoadEntries(storage::IndexEntryReader& reader, const Config& config) {
                       blob_size);
         }
         mmap_size_ = blob_size + kFMIndexMmapPadding;
-        int fd = open(mmap_filepath_.c_str(), O_RDONLY);
-        if (fd < 0) {
-            ThrowInfo(ErrorCode::FileOpenFailed,
-                      "failed to open staged FM index file {}: {}",
-                      mmap_filepath_,
-                      strerror(errno));
-        }
-        auto fd_guard = folly::makeGuard([fd]() { close(fd); });
         mmap_data_ = static_cast<char*>(
-            mmap(nullptr, mmap_size_, PROT_READ, MAP_PRIVATE, fd, 0));
+            index_mmap_->MapPath(mmap_filepath_, mmap_size_));
         if (mmap_data_ == MAP_FAILED) {
             // stage_guard removes the staged file as the exception unwinds (mmap
             // never committed); strerror(errno) is read before that runs.
@@ -846,7 +847,7 @@ FMIndex::PlanLoad(const storage::IndexEntryDirectory& directory,
         auto mmap_path =
             local_prefix + std::string("/") + FMINDEX_BLOB_FILE_NAME;
         context->blob_file = std::make_shared<storage::IndexFileTarget>(
-            mmap_path, context->mmap_size, true);
+            mmap_path, context->mmap_size, true, index_mmap_);
         plan.entries.push_back(storage::EntryLoadPlan{
             FMINDEX_BLOB_FILE_NAME,
             storage::FileEntryTarget{
@@ -905,23 +906,15 @@ FMIndex::FinishLoadAsync(IndexLoadPlan& plan, const Config& config) {
     char* new_mmap_data = nullptr;
     auto mmap_guard = folly::makeGuard([&]() {
         if (new_mmap_data != nullptr && new_mmap_data != MAP_FAILED) {
-            munmap(new_mmap_data, context->mmap_size);
+            this->index_mmap_->Unmap(new_mmap_data, context->mmap_size);
         }
     });
     if (context->use_mmap) {
         AssertInfo(
             context->blob_file != nullptr && context->blob_file->Prepared(),
             "FMIndex mmap target is not prepared");
-        int fd = open(context->blob_file->path.c_str(), O_RDONLY);
-        if (fd < 0) {
-            ThrowInfo(ErrorCode::FileOpenFailed,
-                      "failed to open staged FM index file {}: {}",
-                      context->blob_file->path,
-                      strerror(errno));
-        }
-        auto fd_guard = folly::makeGuard([fd]() { close(fd); });
         new_mmap_data = static_cast<char*>(
-            mmap(nullptr, context->mmap_size, PROT_READ, MAP_PRIVATE, fd, 0));
+            index_mmap_->MapPath(context->blob_file->path, context->mmap_size));
         if (new_mmap_data == MAP_FAILED) {
             ThrowInfo(ErrorCode::MmapError,
                       "failed to mmap FM index: {}",
@@ -999,8 +992,7 @@ FMIndex::FinishLoadAsync(IndexLoadPlan& plan, const Config& config) {
     ComputeTotalTokens();
     ComputeByteSize();
     if (mmap_data_ != nullptr && mmap_data_ != MAP_FAILED) {
-        const auto estimated_cell = CellByteSize();
-        SetCellSize({ByteSize(), estimated_cell.file_bytes});
+        SetCellMemorySize(ByteSize());
     }
     LOG_INFO(
         "FinishLoadAsync FM index done, field id: {}, total rows: "

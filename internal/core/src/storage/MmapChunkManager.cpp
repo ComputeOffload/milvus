@@ -24,6 +24,7 @@
 #include <utility>
 
 #include "common/EasyAssert.h"
+#include "storage/DaxRegionManager.h"
 #include "glog/logging.h"
 #include "log/Log.h"
 #include "monitor/Monitor.h"
@@ -34,6 +35,14 @@
 #include "storage/LocalChunkManagerSingleton.h"
 
 namespace milvus::storage {
+// UnRegister stops allocations; existing descriptors retain their payloads.
+struct DaxChunkState {
+    std::mutex mutex;
+    bool registered{true};
+    std::shared_ptr<const uint8_t> identity;
+    std::vector<MmapMemoryView> allocations;
+};
+
 namespace {
 static constexpr int kMmapDefaultProt = PROT_WRITE | PROT_READ;
 static constexpr int kMmapDefaultFlags = MAP_SHARED;
@@ -239,6 +248,9 @@ MmapBlocksHandler::FitCache(const uint64_t size) {
 }
 
 MmapChunkManager::~MmapChunkManager() {
+    if (dax_allocator_) {
+        return;
+    }
     // munmap all mmap_blocks before remove dir
     for (auto it = blocks_table_.begin(); it != blocks_table_.end();) {
         it = blocks_table_.erase(it);
@@ -256,6 +268,14 @@ MmapChunkManager::~MmapChunkManager() {
 
 MmapChunkDescriptorPtr
 MmapChunkManager::Register() {
+    if (dax_allocator_) {
+        auto descriptor = MmapChunkDescriptorPtr(
+            new MmapChunkDescriptor(descriptor_counter_.fetch_add(1)),
+            [](MmapChunkDescriptor* ptr) { delete ptr; });
+        descriptor->dax_state_ = std::make_shared<DaxChunkState>();
+        descriptor->dax_state_->identity = dax_identity_;
+        return descriptor;
+    }
     // Construct the owner before taking mtx_: shared_ptr allocation failure
     // invokes its deleter, which takes this same lock in UnRegister().
     auto new_descriptor = std::shared_ptr<MmapChunkDescriptor>(
@@ -273,6 +293,16 @@ MmapChunkManager::Register() {
 void
 MmapChunkManager::UnRegister(const MmapChunkDescriptorPtr descriptor) {
     AssertInfo(descriptor != nullptr, "fail to unregister a nullptr.");
+    if (dax_allocator_) {
+        auto state = descriptor->dax_state_;
+        AssertInfo(state && state->identity == dax_identity_,
+                   "DAX descriptor belongs to another manager");
+        std::lock_guard lock(state->mutex);
+        state->registered = false;
+        return;
+    }
+    AssertInfo(!descriptor->dax_state_,
+               "DAX descriptor used with file manager");
     MmapChunkDescriptor::ID blocks_table_key = descriptor->GetId();
     UnRegister(blocks_table_key);
 }
@@ -293,6 +323,17 @@ MmapChunkManager::UnRegister(
 
 bool
 MmapChunkManager::HasRegister(const MmapChunkDescriptorPtr descriptor) {
+    if (dax_allocator_) {
+        if (!descriptor || !descriptor->dax_state_) {
+            return false;
+        }
+        auto state = descriptor->dax_state_;
+        std::lock_guard lock(state->mutex);
+        return state->identity == dax_identity_ && state->registered;
+    }
+    if (!descriptor || descriptor->dax_state_) {
+        return false;
+    }
     std::shared_lock<std::shared_mutex> lck(mtx_);
     return (blocks_table_.find(descriptor->GetId()) != blocks_table_.end());
 }
@@ -300,17 +341,29 @@ MmapChunkManager::HasRegister(const MmapChunkDescriptorPtr descriptor) {
 void*
 MmapChunkManager::Allocate(const MmapChunkDescriptorPtr descriptor,
                            const uint64_t size) {
-    AssertInfo(HasRegister(descriptor),
+    AssertInfo(descriptor != nullptr, "mmap descriptor is null");
+    if (dax_allocator_) {
+        auto state = descriptor->dax_state_;
+        AssertInfo(state && state->identity == dax_identity_,
+                   "DAX descriptor belongs to another manager");
+        std::lock_guard lock(state->mutex);
+        AssertInfo(state->registered, "DAX descriptor is unregistered");
+        // Preserve the chunk API's non-null zero-size allocation.
+        auto view = dax_allocator_->Allocate(size == 0 ? 1 : size);
+        auto* data = view.data();
+        state->allocations.push_back(std::move(view));
+        return data;
+    }
+    std::unique_lock<std::shared_mutex> lck(mtx_);
+    auto entry = blocks_table_.find(descriptor->GetId());
+    AssertInfo(!descriptor->dax_state_ && entry != blocks_table_.end(),
                "descriptor {} has not been register.",
                descriptor->GetId());
-    std::unique_lock<std::shared_mutex> lck(mtx_);
-    auto blocks_table_key = descriptor->GetId();
+    auto& blocks = entry->second;
     if (size < blocks_handler_->GetFixFileSize()) {
         // find a place to fit in
-        for (auto block_id = 0;
-             block_id < blocks_table_[blocks_table_key].size();
-             block_id++) {
-            auto addr = blocks_table_[blocks_table_key][block_id]->Get(size);
+        for (auto block_id = 0; block_id < blocks.size(); block_id++) {
+            auto addr = blocks[block_id]->Get(size);
             if (addr != nullptr) {
                 return addr;
             }
@@ -325,7 +378,7 @@ MmapChunkManager::Allocate(const MmapChunkDescriptorPtr descriptor,
             ThrowInfo(ErrorCode::MmapError,
                       "fail to allocate from mmap block.");
         }
-        blocks_table_[blocks_table_key].emplace_back(std::move(new_block));
+        blocks.emplace_back(std::move(new_block));
         return addr;
     } else {
         auto new_block = blocks_handler_->AllocateLargeBlock(size);
@@ -337,7 +390,7 @@ MmapChunkManager::Allocate(const MmapChunkDescriptorPtr descriptor,
             ThrowInfo(ErrorCode::MmapError,
                       "fail to allocate from mmap block.");
         }
-        blocks_table_[blocks_table_key].emplace_back(std::move(new_block));
+        blocks.emplace_back(std::move(new_block));
         return addr;
     }
 }
@@ -363,5 +416,12 @@ MmapChunkManager::MmapChunkManager(std::string root_path,
         root_path,
         disk_limit / (1024 * 1024),
         file_size / (1024 * 1024));
+}
+
+MmapChunkManager::MmapChunkManager(std::shared_ptr<DaxRegionManager> allocator)
+    : descriptor_counter_(0),
+      dax_allocator_(std::move(allocator)),
+      dax_identity_(std::make_shared<const uint8_t>(0)) {
+    AssertInfo(dax_allocator_ != nullptr, "DAX allocator is null");
 }
 }  // namespace milvus::storage

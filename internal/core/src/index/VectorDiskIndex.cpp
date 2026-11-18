@@ -14,9 +14,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "index/KnowhereMmapProvider.h"
 #include "index/VectorDiskIndex.h"
 
 #include <math.h>
+#include <folly/ScopeGuard.h>
 #include <string.h>
 #include <algorithm>
 #include <cstdint>
@@ -68,6 +70,46 @@ namespace milvus::index {
 namespace {
 
 constexpr const char* EMPTY_EMB_LIST_OFFSET_KEY = "empty_emb_list_offsets";
+constexpr const char* MINHASH_INDEX_FILE = "minhash_lsh_index";
+
+class MemoryIndexMetadata {
+ public:
+    std::map<std::string, std::vector<uint8_t>> files;
+
+    bool
+    Exist(const std::string& path) const {
+        return files.count(path) != 0;
+    }
+    size_t
+    Size(const std::string& path) const {
+        return files.at(path).size();
+    }
+    void
+    Read(const std::string& path, size_t offset, void* out, size_t size) const {
+        const auto& bytes = files.at(path);
+        if (offset > bytes.size() || size > bytes.size() - offset)
+            ThrowInfo(DataFormatBroken, "short index metadata: {}", path);
+        if (size)
+            memcpy(out, bytes.data() + offset, size);
+    }
+};
+
+bool
+MinHashHeaderUsesMmap(const std::vector<uint8_t>& header,
+                      const Config& config) {
+    // MinHashLSH stores five size_t values followed by int64_t data_pos.
+    // A data_pos of -1 means raw vectors are absent, regardless of load config.
+    constexpr size_t offset = 5 * sizeof(size_t);
+    if (header.size() < offset + sizeof(int64_t))
+        ThrowInfo(DataFormatBroken, "truncated MINHASH index header");
+    int64_t data_pos;
+    memcpy(&data_pos, header.data() + offset, sizeof(data_pos));
+    if (data_pos < -1)
+        ThrowInfo(DataFormatBroken, "invalid MINHASH raw data offset");
+    return !GetValueFromConfig<bool>(config, "mh_lsh_code_in_mem")
+                .value_or(true) ||
+           data_pos != -1;
+}
 
 struct EmptyEmbListState {
     int64_t dim = 0;
@@ -304,7 +346,10 @@ VectorDiskAnnIndex<T>::VectorDiskAnnIndex(
         local_chunk_manager->RemoveDir(local_index_path_prefix);
     }
     CheckCompatible(version);
-    local_chunk_manager->CreateDir(local_index_path_prefix);
+    if (!(file_manager_context.for_loading_index && index_mmap_->IsDax() &&
+          index_type == knowhere::IndexEnum::INDEX_MINHASH_LSH)) {
+        local_chunk_manager->CreateDir(local_index_path_prefix);
+    }
     auto diskann_index_pack =
         knowhere::Pack(std::shared_ptr<milvus::FileManager>(file_manager_));
     auto get_index_obj = knowhere::IndexFactory::Instance().Create<T>(
@@ -333,6 +378,18 @@ VectorDiskAnnIndex<T>::Load(milvus::tracer::TraceContext ctx,
                             const Config& config) {
     knowhere::Json load_config = update_load_json(config);
 
+    auto clear_inputs = folly::makeGuard([&] { index_mmap_->ClearPayloads(); });
+    const bool minhash =
+        GetIndexType() == knowhere::IndexEnum::INDEX_MINHASH_LSH;
+    const bool minhash_dax = minhash && index_mmap_->IsDax();
+    bool minhash_mmap = false;
+    const auto local_index_path_prefix =
+        file_manager_->GetLocalIndexObjectPrefix();
+    auto local_chunk_manager =
+        storage::LocalChunkManagerSingleton::GetInstance().GetChunkManager();
+    OwnedValidData disk_valid_data;
+    std::optional<EmptyEmbListState> empty_emb_list_state;
+
     // start read file span with active scope
     {
         auto read_file_span =
@@ -351,28 +408,75 @@ VectorDiskAnnIndex<T>::Load(milvus::tracer::TraceContext ctx,
                 .value_or(milvus::proto::common::LoadPriority::HIGH);
         auto cache_files = GetCacheFilesForDiskIndexLoad(
             index_files.value(), index_.LoadIndexWithStream());
-        if (!cache_files.empty()) {
-            file_manager_->CacheIndexToDisk(cache_files, load_priority);
+        if (minhash_dax) {
+            auto metadata = std::make_shared<MemoryIndexMetadata>();
+            for (const auto* name :
+                 {VALID_DATA_KEY, EMPTY_EMB_LIST_OFFSET_KEY}) {
+                auto bytes = file_manager_->ReadIndexFileToMemory(
+                    cache_files, name, load_priority);
+                if (bytes)
+                    metadata->files.emplace(
+                        local_index_path_prefix + "/" + name,
+                        std::move(*bytes));
+            }
+            disk_valid_data = ReadDiskValidData(
+                metadata, local_index_path_prefix + "/" + VALID_DATA_KEY);
+            empty_emb_list_state = ReadDiskEmptyEmbListOffsets(
+                metadata,
+                local_index_path_prefix + "/" + EMPTY_EMB_LIST_OFFSET_KEY);
+            const bool all_null =
+                disk_valid_data.found &&
+                std::all_of(disk_valid_data.bitmap.begin(),
+                            disk_valid_data.bitmap.end(),
+                            [](uint8_t value) { return value == 0; });
+            if (!all_null && !empty_emb_list_state) {
+                const auto header = file_manager_->ReadIndexFileToMemory(
+                    cache_files,
+                    MINHASH_INDEX_FILE,
+                    load_priority,
+                    5 * sizeof(size_t) + sizeof(int64_t));
+                if (!header)
+                    ThrowInfo(DataFormatBroken,
+                              "MINHASH index payload is missing");
+                minhash_mmap = MinHashHeaderUsesMmap(*header, load_config);
+                std::vector<std::string> payload_files;
+                const auto prefix = std::string(MINHASH_INDEX_FILE) + "_";
+                for (const auto& path : cache_files) {
+                    if (GetIndexFileName(path).compare(
+                            0, prefix.size(), prefix) == 0)
+                        payload_files.push_back(path);
+                }
+                if (minhash_mmap) {
+                    file_manager_->CacheIndexToDax(payload_files,
+                                                   local_index_path_prefix,
+                                                   load_priority,
+                                                   index_mmap_);
+                } else {
+                    file_manager_->CacheIndexToDisk(payload_files,
+                                                    load_priority);
+                }
+            }
+        } else {
+            if (!cache_files.empty())
+                file_manager_->CacheIndexToDisk(cache_files, load_priority);
+            disk_valid_data = ReadDiskValidData(
+                local_chunk_manager,
+                local_index_path_prefix + "/" + VALID_DATA_KEY);
+            empty_emb_list_state = ReadDiskEmptyEmbListOffsets(
+                local_chunk_manager,
+                local_index_path_prefix + "/" + EMPTY_EMB_LIST_OFFSET_KEY);
         }
         read_file_span->End();
     }
 
-    auto local_chunk_manager =
-        storage::LocalChunkManagerSingleton::GetInstance().GetChunkManager();
-    auto local_index_path_prefix = file_manager_->GetLocalIndexObjectPrefix();
-
-    auto valid_data_path = local_index_path_prefix + "/" + VALID_DATA_KEY;
-    auto disk_valid_data =
-        ReadDiskValidData(local_chunk_manager, valid_data_path);
+    auto provider = MakeKnowhereMmapProvider(index_mmap_);
     const auto restored_id_map =
         RestoreIdMapFromValidData(index_.GetIdMap(),
                                   disk_valid_data.View(),
                                   &load_config,
-                                  local_index_path_prefix);
+                                  local_index_path_prefix,
+                                  provider);
     bool all_null_nullable = restored_id_map.IsAllNullNullable();
-    auto empty_emb_list_state = ReadDiskEmptyEmbListOffsets(
-        local_chunk_manager,
-        local_index_path_prefix + "/" + EMPTY_EMB_LIST_OFFSET_KEY);
     if (!all_null_nullable && !empty_emb_list_state.has_value()) {
         // start engine load index span
         auto span_load_engine =
@@ -381,7 +485,12 @@ VectorDiskAnnIndex<T>::Load(milvus::tracer::TraceContext ctx,
             nostd_span_load_engine(span_load_engine);
         auto engine_scope = opentelemetry::trace::Tracer::WithActiveSpan(
             nostd_span_load_engine);
-        auto stat = index_.Deserialize(knowhere::BinarySet(), load_config);
+        auto stat =
+            index_.Deserialize(knowhere::BinarySet(),
+                               load_config,
+                               minhash && !minhash_mmap ? nullptr : provider);
+        if (provider)
+            provider->RethrowFailure();
         if (stat != knowhere::Status::success)
             ThrowInfo(KnowhereStatusToErrorCode(stat),
                       "failed to Deserialize index, {}",
@@ -404,6 +513,11 @@ VectorDiskAnnIndex<T>::Load(milvus::tracer::TraceContext ctx,
 
                                   "disk metadata-only load");
         }
+    }
+    if (index_mmap_->IsDax()) {
+        const bool no_files =
+            minhash && (all_null_nullable || empty_emb_list_state || minhash_mmap);
+        SetLoadedFileBytes(no_files ? 0 : RetainedFileBytesEstimate());
     }
 }
 
@@ -467,16 +581,21 @@ VectorDiskAnnIndex<T>::Build(const Config& config) {
     auto disk_valid_data =
         ReadDiskValidData(local_chunk_manager, valid_data_path);
     auto dim = GetValueFromConfig<int64_t>(build_config, DIM_KEY);
+    auto provider = MakeKnowhereMmapProvider(index_mmap_);
     auto id_map_dataset =
         GenIdMapDatasetFromValidData(index_.GetIdMap(),
                                      static_cast<int64_t>(raw_data_rows),
                                      dim.value_or(0),
                                      disk_valid_data.View(),
                                      build_config,
-                                     local_index_path_prefix);
+                                     local_index_path_prefix,
+                                     false,
+                                     provider);
     auto build_metadata_id_map = [&](const DatasetPtr& dataset,
                                      const char* context) {
         auto stat = index_.Build(dataset, build_config);
+        if (provider)
+            provider->RethrowFailure();
         if (stat != knowhere::Status::success) {
             ThrowInfo(ErrorCode::IndexBuildError,
                       "failed to build {}, {}",
@@ -575,6 +694,8 @@ VectorDiskAnnIndex<T>::Build(const Config& config) {
     build_config.erase(INSERT_FILES_KEY);
     build_config.erase(VEC_OPT_FIELDS);
     auto stat = index_.Build(id_map_dataset, build_config);
+    if (provider)
+        provider->RethrowFailure();
     if (stat != knowhere::Status::success)
         ThrowInfo(KnowhereBuildStatusToErrorCode(stat),
                   "failed to build disk index, {}",
@@ -619,8 +740,12 @@ VectorDiskAnnIndex<T>::BuildWithDataset(const DatasetPtr& dataset,
         !index_.GetIdMap().IsEnabled()) {
         index_.GetIdMap().SetType(knowhere::IdMap::Type::SEALED);
     }
-    ConfigureIdMapMmapForDataset(
-        index_.GetIdMap(), dataset, build_config, local_index_path_prefix);
+    auto provider = MakeKnowhereMmapProvider(index_mmap_);
+    ConfigureIdMapMmapForDataset(index_.GetIdMap(),
+                                 dataset,
+                                 build_config,
+                                 local_index_path_prefix,
+                                 provider);
     const auto id_map_only_build =
         GetIdMapOnlyBuildPlan(dataset, is_embedding_list);
     if (id_map_only_build.enabled) {
@@ -637,6 +762,8 @@ VectorDiskAnnIndex<T>::BuildWithDataset(const DatasetPtr& dataset,
             file_manager_->AddFile(empty_offsets_path);
         }
         auto stat = index_.Build(dataset, build_config);
+        if (provider)
+            provider->RethrowFailure();
         if (stat != knowhere::Status::success) {
             ThrowInfo(ErrorCode::IndexBuildError,
                       "failed to build metadata-only disk id map, {}",
@@ -702,6 +829,9 @@ VectorDiskAnnIndex<T>::BuildWithDataset(const DatasetPtr& dataset,
     }
 
     auto stat = index_.Build(dataset, build_config);
+
+    if (provider)
+        provider->RethrowFailure();
     if (stat != knowhere::Status::success)
         ThrowInfo(KnowhereBuildStatusToErrorCode(stat),
                   "failed to build index, {}",

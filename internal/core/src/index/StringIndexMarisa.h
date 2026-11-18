@@ -34,10 +34,10 @@ class StringIndexMarisa : public StringIndex {
 
     ~StringIndexMarisa() {
         if (str_ids_mmap_data_ != nullptr && str_ids_mmap_data_ != MAP_FAILED) {
-            munmap(str_ids_mmap_data_, str_ids_mmap_size_);
+            this->index_mmap_->Unmap(str_ids_mmap_data_, str_ids_mmap_size_);
         }
         if (csr_mmap_data_ != nullptr && csr_mmap_data_ != MAP_FAILED) {
-            munmap(csr_mmap_data_, csr_mmap_size_);
+            this->index_mmap_->Unmap(csr_mmap_data_, csr_mmap_size_);
         }
     }
 
@@ -173,6 +173,8 @@ class StringIndexMarisa : public StringIndex {
 
  private:
     Config config_;
+    // Declared before trie_: its external view must be destroyed first.
+    storage::MmapMemoryView trie_memory_;
     marisa::Trie trie_;
 
     // str_ids: maps offset → trie key id.

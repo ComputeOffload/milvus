@@ -296,13 +296,22 @@ func InitRemoteChunkManager(params *paramtable.ComponentParam) error {
 }
 
 func InitMmapManager(params *paramtable.ComponentParam, nodeID int64) error {
+	backend := params.QueryNodeCfg.MmapBackend.GetValue()
+	daxPath := params.QueryNodeCfg.MmapDaxPath.GetValue()
+	if strings.IndexByte(backend, 0) >= 0 || (backend == "dax" && strings.IndexByte(daxPath, 0) >= 0) {
+		return merr.SegcoreError(int32(merr.CodeConfigInvalid), "queryNode.mmap backend/path must not contain NUL bytes")
+	}
 	growingMMapDir := pathutil.GetPath(pathutil.GrowingMMapPath, nodeID)
 	cGrowingMMapDir := C.CString(growingMMapDir)
 	cCacheReadAheadPolicy := C.CString(params.QueryNodeCfg.ReadAheadPolicy.GetValue())
 	cJSONStatsMmapPath := C.CString(params.QueryNodeCfg.MmapDirPath.GetValue())
+	cMmapBackend := C.CString(backend)
+	cMmapDaxPath := C.CString(daxPath)
 	defer C.free(unsafe.Pointer(cGrowingMMapDir))
 	defer C.free(unsafe.Pointer(cCacheReadAheadPolicy))
 	defer C.free(unsafe.Pointer(cJSONStatsMmapPath))
+	defer C.free(unsafe.Pointer(cMmapBackend))
+	defer C.free(unsafe.Pointer(cMmapDaxPath))
 	diskCapacity := params.QueryNodeCfg.DiskCapacityLimit.GetAsUint64()
 	diskLimit := uint64(float64(params.QueryNodeCfg.MaxMmapDiskPercentageForMmapManager.GetAsUint64()*diskCapacity) * 0.01)
 	mmapFileSize := params.QueryNodeCfg.FixedFileSizeForMmapManager.GetAsFloat() * 1024 * 1024
@@ -320,6 +329,8 @@ func InitMmapManager(params *paramtable.ComponentParam, nodeID int64) error {
 		mmap_writeback:           C.bool(params.QueryNodeCfg.MmapWriteback.GetAsBool()),
 		json_stats_enable_mmap:   C.bool(params.QueryNodeCfg.MmapJSONStats.GetAsBool()),
 		json_stats_mmap_path:     cJSONStatsMmapPath,
+		backend:                  cMmapBackend,
+		dax_path:                 cMmapDaxPath,
 	}
 	status := C.InitMmapManager(mmapConfig)
 	return HandleCStatus(&status, "InitMmapManager failed")
@@ -935,6 +946,34 @@ func HandleCStatus(status *C.CStatus, extraInfo string) error {
 	err := merr.SegcoreError(errorCode, errorMsg)
 	mlog.Warn(context.TODO(), "C runtime exception", mlog.Err(err), mlog.String("extra", extraInfo))
 	return err
+}
+
+// CheckMmapHealth returns the process-wide mmap backend error.
+func CheckMmapHealth() error {
+	status := C.CheckMmapHealth()
+	if status.error_code == 0 {
+		return nil
+	}
+	defer C.free(unsafe.Pointer(status.error_msg))
+	return merr.SegcoreError(int32(status.error_code), C.GoString(status.error_msg))
+}
+
+// AcquireMmapPublication guards registration against DAX failure.
+// Until release, do not call segcore, check health, or release segments.
+// The lease may be released on another OS thread.
+func AcquireMmapPublication() (func(), error) {
+	var lease unsafe.Pointer
+	status := C.AcquireMmapPublication(&lease)
+	if status.error_code != 0 {
+		defer C.free(unsafe.Pointer(status.error_msg))
+		return nil, merr.SegcoreError(int32(status.error_code), C.GoString(status.error_msg))
+	}
+	return func() {
+		if lease != nil {
+			C.ReleaseMmapPublication(lease)
+			lease = nil
+		}
+	}, nil
 }
 
 // tlsMinVersionForStorage converts minio config's TLS min version value

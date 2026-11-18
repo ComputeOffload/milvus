@@ -60,6 +60,31 @@ FetchContent_GetProperties( knowhere )
 if ( NOT knowhere_POPULATED )
     FetchContent_Populate( knowhere )
 
+    find_package(Git REQUIRED)
+    execute_process(COMMAND ${GIT_EXECUTABLE} rev-parse HEAD
+                    WORKING_DIRECTORY ${knowhere_SOURCE_DIR}
+                    OUTPUT_VARIABLE _KNOWHERE_HEAD OUTPUT_STRIP_TRAILING_WHITESPACE
+                    COMMAND_ERROR_IS_FATAL ANY)
+    if (NOT _KNOWHERE_HEAD STREQUAL "16e873b1632e2eaf4a04791904d5ee4b96908cb0")
+        message(FATAL_ERROR "Review DAX mmap provider patch for Knowhere ${_KNOWHERE_HEAD}")
+    endif()
+    set(_DAX_PATCH "${CMAKE_CURRENT_SOURCE_DIR}/patches/mmap-provider.patch")
+    execute_process(COMMAND ${GIT_EXECUTABLE} apply --check ${_DAX_PATCH}
+                    WORKING_DIRECTORY ${knowhere_SOURCE_DIR}
+                    RESULT_VARIABLE _DAX_APPLY_RESULT ERROR_QUIET)
+    if (_DAX_APPLY_RESULT EQUAL 0)
+        execute_process(COMMAND ${GIT_EXECUTABLE} apply ${_DAX_PATCH}
+                        WORKING_DIRECTORY ${knowhere_SOURCE_DIR}
+                        COMMAND_ERROR_IS_FATAL ANY)
+    else()
+        execute_process(COMMAND ${GIT_EXECUTABLE} apply --reverse --check ${_DAX_PATCH}
+                        WORKING_DIRECTORY ${knowhere_SOURCE_DIR}
+                        RESULT_VARIABLE _DAX_ALREADY_APPLIED ERROR_QUIET)
+        if (NOT _DAX_ALREADY_APPLIED EQUAL 0)
+            message(FATAL_ERROR "Knowhere DAX patch cannot be applied cleanly; inspect local dependency changes")
+        endif()
+    endif()
+
     # Adding the following target:
     # knowhere
     add_subdirectory( ${knowhere_SOURCE_DIR}

@@ -23,10 +23,12 @@ namespace milvus::storage {
 
 IndexFileTarget::IndexFileTarget(std::string path,
                                  size_t file_size,
-                                 bool retain_on_success)
+                                 bool retain_on_success,
+                                 std::shared_ptr<IndexMmapStorage> storage)
     : path(std::move(path)),
       file_size(file_size),
-      retain_on_success(retain_on_success) {
+      retain_on_success(retain_on_success),
+      storage_(std::move(storage)) {
 }
 
 IndexFileTarget::~IndexFileTarget() {
@@ -36,6 +38,10 @@ IndexFileTarget::~IndexFileTarget() {
 void
 IndexFileTarget::Prepare(io::Priority priority) {
     if (Prepared()) {
+        return;
+    }
+    if (IsDax()) {
+        memory_ = storage_->CreatePayload(path, file_size);
         return;
     }
     AssertInfo(
@@ -48,6 +54,16 @@ IndexFileTarget::Prepare(io::Priority priority) {
 
 void
 IndexFileTarget::WriteAt(size_t offset, const void* data, size_t bytes) {
+    if (IsDax()) {
+        AssertInfo(!finished_ && memory_.has_owner() && offset <= file_size &&
+                       bytes <= file_size - offset,
+                   "DAX index write exceeds target: {}",
+                   path);
+        if (bytes) {
+            memcpy(memory_.data() + offset, data, bytes);
+        }
+        return;
+    }
     AssertInfo(writer_ != nullptr, "Staging file '{}' is not open", path);
     writer_->WriteAt(offset, data, bytes);
 }
@@ -55,6 +71,13 @@ IndexFileTarget::WriteAt(size_t offset, const void* data, size_t bytes) {
 void
 IndexFileTarget::Finish() {
     if (finished_) {
+        return;
+    }
+    if (IsDax()) {
+        AssertInfo(memory_.has_owner(), "DAX index target is not prepared");
+        storage_->CheckHealthy();
+        auto guard = storage_->LockPublication();
+        finished_ = true;
         return;
     }
     AssertInfo(writer_ != nullptr, "Staging file '{}' is not open", path);
@@ -67,12 +90,21 @@ void
 IndexFileTarget::Commit() {
     AssertInfo(
         finished_, "Staging file '{}' must be finished before commit", path);
+    auto guard = storage_ ? storage_->LockPublication()
+                          : cachinglayer::PublicationGate::Guard{};
     committed_ = retain_on_success;
 }
 
 void
 IndexFileTarget::Cleanup() noexcept {
-    if (committed_) {
+    if (committed_)
+        return;
+    if (IsDax()) {
+        if (memory_.has_owner()) {
+            storage_->RemovePayload(path);
+            memory_ = {};
+        }
+        finished_ = false;
         return;
     }
     const bool owns_file = Prepared();

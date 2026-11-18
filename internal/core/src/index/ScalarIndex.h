@@ -40,6 +40,16 @@ using MemFileManagerImplPtr = std::shared_ptr<MemFileManagerImpl>;
 
 namespace milvus::index {
 
+inline bool
+IsScalarIndexMmapSupported(const IndexType& index_type) {
+    return index_type == BITMAP_INDEX_TYPE || index_type == HYBRID_INDEX_TYPE ||
+           index_type == INVERTED_INDEX_TYPE ||
+           // NGRAM uses InvertedIndexTantivy, whose runtime type is INVERTED.
+           index_type == NGRAM_INDEX_TYPE || index_type == MARISA_TRIE ||
+           index_type == MARISA_TRIE_UPPER || index_type == ASCENDING_SORT ||
+           index_type == FMINDEX_INDEX_TYPE;
+}
+
 enum class ScalarIndexType {
     NONE = 0,
     BITMAP,
@@ -205,13 +215,7 @@ class ScalarIndex : public IndexBase {
 
     virtual bool
     IsMmapSupported() const override {
-        return index_type_ == milvus::index::BITMAP_INDEX_TYPE ||
-               index_type_ == milvus::index::HYBRID_INDEX_TYPE ||
-               index_type_ == milvus::index::INVERTED_INDEX_TYPE ||
-               index_type_ == milvus::index::MARISA_TRIE ||
-               index_type_ == milvus::index::MARISA_TRIE_UPPER ||
-               index_type_ == milvus::index::ASCENDING_SORT ||
-               index_type_ == milvus::index::FMINDEX_INDEX_TYPE;
+        return IsScalarIndexMmapSupported(index_type_);
     }
 
     bool
@@ -316,6 +320,12 @@ class ScalarIndex : public IndexBase {
                      folly::CancellationToken cancellation_token);
 
  protected:
+    void
+    FinalizeLoadResourceUsage() {
+        if (this->index_mmap_->IsDax() && IsMmapSupported())
+            this->SetLoadedFileBytes(0);
+    }
+
     // Execute a LIKE-pattern query inside PatternMatch implementations.
     // @param pattern: a raw SQL LIKE pattern (e.g. "%hello%", "abc_def"),
     //   NOT a regex. Implementations must convert internally if needed

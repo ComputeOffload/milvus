@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "index/KnowhereMmapProvider.h"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -208,8 +209,11 @@ inline constexpr const char* ID_MAP_MMAP_DIR = "id_mapping_mmap";
 inline void
 ConfigureIdMapMmap(knowhere::IdMap& id_map,
                    const Config& config,
-                   const std::string& local_index_path_prefix) {
+                   const std::string& local_index_path_prefix,
+                   std::shared_ptr<KnowhereMmapProvider> provider =
+                       MakeKnowhereMmapProvider()) {
     knowhere::IdMapMmapOptions options;
+    options.provider = std::move(provider);
     options.enable_in_to_out_ids =
         GetValueFromConfig<bool>(config, ENABLE_MMAP_I2O_MAP).value_or(false);
     options.enable_out_to_in_ids =
@@ -233,11 +237,14 @@ inline void
 ConfigureIdMapMmapForDataset(knowhere::IdMap& id_map,
                              const DatasetPtr& dataset,
                              const Config& config,
-                             const std::string& local_index_path_prefix) {
+                             const std::string& local_index_path_prefix,
+                             std::shared_ptr<KnowhereMmapProvider> provider =
+                                 MakeKnowhereMmapProvider()) {
     if (dataset == nullptr || !dataset->HasIdMapData()) {
         return;
     }
-    ConfigureIdMapMmap(id_map, config, local_index_path_prefix);
+    ConfigureIdMapMmap(
+        id_map, config, local_index_path_prefix, std::move(provider));
 }
 
 inline DatasetPtr
@@ -247,7 +254,9 @@ GenIdMapDatasetFromValidData(knowhere::IdMap& id_map,
                              const ValidDataView& valid_data,
                              const Config& config,
                              const std::string& local_index_path_prefix,
-                             bool is_sparse = false) {
+                             bool is_sparse = false,
+                             std::shared_ptr<KnowhereMmapProvider> provider =
+                                 MakeKnowhereMmapProvider()) {
     if (!valid_data.found) {
         return nullptr;
     }
@@ -256,7 +265,8 @@ GenIdMapDatasetFromValidData(knowhere::IdMap& id_map,
     }
     AssertInfo(id_map.type() == knowhere::IdMap::Type::SEALED,
                "nullable sealed vector index requires sealed id map storage");
-    ConfigureIdMapMmap(id_map, config, local_index_path_prefix);
+    ConfigureIdMapMmap(
+        id_map, config, local_index_path_prefix, std::move(provider));
     return GenIdMapDataset(rows, dim, valid_data, is_sparse);
 }
 
@@ -336,7 +346,9 @@ inline RestoredIdMap
 RestoreIdMapFromValidData(knowhere::IdMap& id_map,
                           const ValidDataView& valid_data,
                           const Config* mmap_config = nullptr,
-                          const std::string& mmap_path_prefix = {}) {
+                          const std::string& mmap_path_prefix = {},
+                          std::shared_ptr<KnowhereMmapProvider> provider =
+                              MakeKnowhereMmapProvider()) {
     if (!valid_data.found) {
         return {};
     }
@@ -346,7 +358,8 @@ RestoreIdMapFromValidData(knowhere::IdMap& id_map,
     AssertInfo(id_map.type() == knowhere::IdMap::Type::SEALED,
                "nullable sealed vector index requires sealed id map storage");
     if (mmap_config != nullptr) {
-        ConfigureIdMapMmap(id_map, *mmap_config, mmap_path_prefix);
+        ConfigureIdMapMmap(
+            id_map, *mmap_config, mmap_path_prefix, std::move(provider));
     }
     id_map.AddFromData(MakeIdMapData(valid_data));
     return {true, IsAllNullNullable(id_map)};
@@ -359,13 +372,16 @@ RestoreIdMapFromValidDataPayload(knowhere::IdMap& id_map,
                                  const uint8_t* bitmap_data,
                                  int64_t bitmap_size,
                                  const Config* mmap_config = nullptr,
-                                 const std::string& mmap_path_prefix = {}) {
+                                 const std::string& mmap_path_prefix = {},
+                                 std::shared_ptr<KnowhereMmapProvider>
+                                     provider = MakeKnowhereMmapProvider()) {
     return RestoreIdMapFromValidData(
         id_map,
         LoadValidDataViewFromPayload(
             count_data, count_size, bitmap_data, bitmap_size),
         mmap_config,
-        mmap_path_prefix);
+        mmap_path_prefix,
+        std::move(provider));
 }
 
 inline RestoredIdMap

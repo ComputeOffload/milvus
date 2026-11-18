@@ -2024,7 +2024,9 @@ ChunkedSegmentSealedImpl::ResizeStateBitsetsLocked(
 void
 ChunkedSegmentSealedImpl::ClearPublishedStateLocked() {
     MutatePublishedStateLocked(
-        [&](PublishedSegmentState& state) { ClearState(state); });
+        [&](PublishedSegmentState& state) { ClearState(state); },
+        nullptr,
+        PublicationKind::Retire);
 }
 
 void
@@ -2105,12 +2107,15 @@ void
 ChunkedSegmentSealedImpl::PublishFieldDroppedLocked(
     FieldId field_id,
     const std::shared_ptr<const RuntimeResourceState>& runtime) {
-    MutatePublishedStateLocked([&](PublishedSegmentState& state) {
-        if (runtime != nullptr) {
-            state.runtime = runtime;
-        }
-        DropFieldFromState(state, field_id);
-    });
+    MutatePublishedStateLocked(
+        [&](PublishedSegmentState& state) {
+            if (runtime != nullptr) {
+                state.runtime = runtime;
+            }
+            DropFieldFromState(state, field_id);
+        },
+        nullptr,
+        PublicationKind::Retire);
 }
 
 void
@@ -2125,7 +2130,8 @@ ChunkedSegmentSealedImpl::PublishIndexDroppedLocked(
             }
             DropIndexFromState(state, field_id);
         },
-        op_ctx);
+        op_ctx,
+        PublicationKind::Retire);
 }
 
 void
@@ -2222,47 +2228,62 @@ ChunkedSegmentSealedImpl::HasJsonStats(FieldId field_id) const {
 void
 ChunkedSegmentSealedImpl::PublishState(
     PublishLease& publish_lease,
-    const std::shared_ptr<const PublishedSegmentState>& state) {
+    const std::shared_ptr<const PublishedSegmentState>& state,
+    PublicationKind kind) {
     if (!state) {
         return;
     }
     AssertInfo(publish_lease.valid(), "online publication requires a lease");
-    std::atomic_store(&published_state_, state);
-    publish_lease.MarkPublished();
+    // Destroy the retired state outside the gate; its deleter may lock the allocator.
+    std::shared_ptr<const PublishedSegmentState> retired;
+    {
+        auto guard = publication_gate_ && kind == PublicationKind::Install
+                         ? publication_gate_->Lock()
+                         : cachinglayer::PublicationGate::Guard{};
+        retired = std::atomic_exchange(&published_state_, state);
+        publish_lease.MarkPublished();
+    }
 }
 
 void
 ChunkedSegmentSealedImpl::PublishState(
-    PublishLease& publish_lease, std::shared_ptr<PublishedSegmentState> state) {
+    PublishLease& publish_lease,
+    std::shared_ptr<PublishedSegmentState> state,
+    PublicationKind kind) {
     PublishState(
         publish_lease,
-        std::const_pointer_cast<const PublishedSegmentState>(std::move(state)));
+        std::const_pointer_cast<const PublishedSegmentState>(std::move(state)),
+        kind);
 }
 
 void
 ChunkedSegmentSealedImpl::PublishStateOnline(
     const std::shared_ptr<const PublishedSegmentState>& state,
     milvus::OpContext* op_ctx,
-    PublishMode publish_mode) {
+    PublishMode publish_mode,
+    PublicationKind kind) {
     if (!state) {
         return;
     }
+    // Drain readers before taking the gate; they may still allocate or probe health.
     auto publish_lease =
         publish_mode == PublishMode::FailFast
             ? operation_gate_.AcquirePublishFailFast(op_ctx, id_)
             : operation_gate_.AcquirePublish(op_ctx, id_);
-    PublishState(publish_lease, state);
+    PublishState(publish_lease, state, kind);
 }
 
 void
 ChunkedSegmentSealedImpl::PublishStateOnline(
     std::shared_ptr<PublishedSegmentState> state,
     milvus::OpContext* op_ctx,
-    PublishMode publish_mode) {
+    PublishMode publish_mode,
+    PublicationKind kind) {
     PublishStateOnline(
         std::const_pointer_cast<const PublishedSegmentState>(std::move(state)),
         op_ctx,
-        publish_mode);
+        publish_mode,
+        kind);
 }
 
 void
@@ -4607,16 +4628,20 @@ ChunkedSegmentSealedImpl::DropFieldData(
             next_runtime->vec_binlog_config.erase(field_id);
             auto published_runtime =
                 ToConstRuntimeState(std::move(next_runtime));
-            MutatePublishedStateLocked([&](PublishedSegmentState& state) {
-                state.runtime = published_runtime;
-                clear_bit_if_present(state.published_binlog_index_ready_bitset,
-                                     field_id);
-                clear_bit_if_present(state.binlog_index_bitset, field_id);
-                if (!get_bit_if_present(state.index_ready_bitset, field_id)) {
-                    ClearPublishedIndexRawDataInState(state, field_id);
-                    ClearIndexRawDataInState(state, field_id);
-                }
-            });
+            MutatePublishedStateLocked(
+                [&](PublishedSegmentState& state) {
+                    state.runtime = published_runtime;
+                    clear_bit_if_present(
+                        state.published_binlog_index_ready_bitset, field_id);
+                    clear_bit_if_present(state.binlog_index_bitset, field_id);
+                    if (!get_bit_if_present(state.index_ready_bitset,
+                                            field_id)) {
+                        ClearPublishedIndexRawDataInState(state, field_id);
+                        ClearIndexRawDataInState(state, field_id);
+                    }
+                },
+                nullptr,
+                PublicationKind::Retire);
         }
         return;
     }
@@ -5268,7 +5293,9 @@ ChunkedSegmentSealedImpl::ChunkedSegmentSealedImpl(
     const SegcoreConfig& segcore_config,
     int64_t segment_id,
     bool is_sorted_by_pk)
-    : segcore_config_(segcore_config),
+    : publication_gate_(
+          storage::MmapManager::GetInstance().GetPublicationGate()),
+      segcore_config_(segcore_config),
       mmap_descriptor_(storage::MmapManager::GetInstance()
                            .GetMmapChunkManager()
                            ->Register()),
@@ -7846,6 +7873,7 @@ ChunkedSegmentSealedImpl::PrepareLoadDiffForReopen(
     StagedStateCommitter& committer) {
     milvus::tracer::TraceContext trace_ctx;
 
+    storage::MmapManager::GetInstance().CheckHealthy(true);
     CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
     if (!diff.indexes_to_load.empty()) {
         LoadBatchIndexes(trace_ctx,
@@ -8189,6 +8217,7 @@ ChunkedSegmentSealedImpl::ReopenSchemaLocked(milvus::OpContext* op_ctx,
     delta.published_binlog_index_ready_bitset =
         staged->published_binlog_index_ready_bitset.clone();
     delta.published_index_has_raw_data = staged->published_index_has_raw_data;
+    storage::MmapManager::GetInstance().CheckHealthy(true);
     committer.Publish(current, delta, op_ctx, publish_mode);
 
     LOG_INFO("Schema-only reopen segment {} done", id_);
@@ -8271,6 +8300,7 @@ ChunkedSegmentSealedImpl::Reopen(
     delta.published_binlog_index_ready_bitset =
         staged->published_binlog_index_ready_bitset.clone();
     delta.published_index_has_raw_data = staged->published_index_has_raw_data;
+    storage::MmapManager::GetInstance().CheckHealthy(true);
     committer.Publish(current, delta, op_ctx);
 
     LOG_INFO("Reopen segment {} done", id_);
@@ -8306,6 +8336,7 @@ ChunkedSegmentSealedImpl::ApplyLoadDiff(milvus::OpContext* op_ctx,
     delta.published_binlog_index_ready_bitset =
         staged->published_binlog_index_ready_bitset.clone();
     delta.published_index_has_raw_data = staged->published_index_has_raw_data;
+    storage::MmapManager::GetInstance().CheckHealthy(true);
     committer.Publish(current, delta, op_ctx);
 }
 
@@ -9386,6 +9417,7 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
 void
 ChunkedSegmentSealedImpl::Load(milvus::tracer::TraceContext& trace_ctx,
                                milvus::OpContext* op_ctx) {
+    storage::MmapManager::GetInstance().CheckHealthy(true);
     // Serialize with Reopen(pb)/SetLoadInfo. Runtime-only updates produced by
     // ApplyLoadDiff are committed through COW helpers after the data is loaded.
     std::lock_guard<std::mutex> reopen_guard(reopen_mutex_);

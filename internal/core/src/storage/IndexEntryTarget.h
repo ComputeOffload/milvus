@@ -32,6 +32,7 @@
 
 #include "common/EasyAssert.h"
 #include "storage/FileWriter.h"
+#include "storage/IndexMmapStorage.h"
 
 namespace milvus::storage {
 
@@ -41,7 +42,6 @@ struct MemoryEntryTarget {
     size_t bytes;
 };
 
-// Shared by entries writing different regions of the same local file.
 // Prepare, Finish and Cleanup run on LocalFileIOPool. All writes must drain
 // before Finish, Commit or Cleanup; cleanup precedes releasing directory leases.
 struct IndexFileTarget {
@@ -50,18 +50,28 @@ struct IndexFileTarget {
     const bool retain_on_success;
 
     // Describes the destination without opening it.
-    IndexFileTarget(std::string path, size_t file_size, bool retain_on_success);
+    IndexFileTarget(std::string path,
+                    size_t file_size,
+                    bool retain_on_success,
+                    std::shared_ptr<IndexMmapStorage> storage = nullptr);
     IndexFileTarget(const IndexFileTarget&) = delete;
     IndexFileTarget&
     operator=(const IndexFileTarget&) = delete;
     ~IndexFileTarget();
 
-    // Opens the writer once; validates the size before touching the file.
     void
     Prepare(io::Priority priority);
     bool
     Prepared() const noexcept {
-        return writer_ != nullptr || finished_;
+        return writer_ != nullptr || memory_.has_owner() || finished_;
+    }
+    bool
+    IsDax() const noexcept {
+        return storage_ && storage_->IsDax();
+    }
+    uint8_t*
+    Data() {
+        return memory_.data();
     }
     // Writes a non-overlapping range using the shared write limiter.
     void
@@ -76,13 +86,14 @@ struct IndexFileTarget {
     Committed() const noexcept {
         return committed_;
     }
-    // Removes an uncommitted file, even when other shared owners remain.
     // Safe to repeat; destruction also calls this as a fallback.
     void
     Cleanup() noexcept;
 
  private:
     std::unique_ptr<PositionedFileWriter> writer_;
+    std::shared_ptr<IndexMmapStorage> storage_;
+    MmapMemoryView memory_;
     bool finished_{false};
     bool committed_{false};
 };

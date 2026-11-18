@@ -197,6 +197,9 @@ func (sd *shardDelegator) ProcessInsert(insertRecords map[int64]*InsertData) {
 
 		err := growing.Insert(context.Background(), insertData.RowIDs, insertData.Timestamps, insertData.InsertRecord)
 		if err != nil {
+			if newGrowingSegment {
+				growing.Release(context.Background())
+			}
 			log.Error(context.TODO(), "failed to insert data into growing segment",
 				mlog.FieldSegmentID(segmentID),
 				mlog.Err(err),
@@ -228,10 +231,14 @@ func (sd *shardDelegator) ProcessInsert(insertRecords map[int64]*InsertData) {
 
 			if !sd.distribution.GrowingSegmentExists(segmentID) {
 				// register created growing segment after insert, avoid to add empty growing to delegator
+				if err := sd.segmentManager.Put(context.Background(), segments.SegmentTypeGrowing, growing); err != nil {
+					sd.growingSegmentLock.Unlock()
+					growing.Release(context.Background())
+					panic(err)
+				}
 				if idfOracle := sd.getIDFOracle(); idfOracle != nil {
 					idfOracle.RegisterGrowing(segmentID, insertData.BM25Stats)
 				}
-				sd.segmentManager.Put(context.Background(), segments.SegmentTypeGrowing, growing)
 				sd.addGrowing(SegmentEntry{
 					NodeID:        paramtable.GetNodeID(),
 					SegmentID:     segmentID,

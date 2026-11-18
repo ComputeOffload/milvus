@@ -54,6 +54,7 @@
 #include "pb/common.pb.h"
 #include "pb/schema.pb.h"
 #include "storage/FileWriter.h"
+#include "storage/IndexPayloadWriter.h"
 #include "storage/IndexEntryReader.h"
 #include "storage/IndexEntryWriter.h"
 #include "storage/MemFileManagerImpl.h"
@@ -202,10 +203,11 @@ StringIndexSort::StringIndexSort(
 StringIndexSort::~StringIndexSort() {
     if (mmap_meta_data_ != nullptr && mmap_meta_data_ != MAP_FAILED &&
         mmap_meta_size_ > 0) {
-        munmap(mmap_meta_data_, mmap_meta_size_);
+        this->index_mmap_->Unmap(mmap_meta_data_, mmap_meta_size_);
     }
     if (!mmap_meta_filepath_.empty()) {
-        unlink(mmap_meta_filepath_.c_str());
+        if (!index_mmap_->IsDax())
+            unlink(mmap_meta_filepath_.c_str());
     }
 }
 
@@ -466,7 +468,7 @@ StringIndexSort::LoadWithoutAssemble(const BinarySet& binary_set,
     // Check if mmap is enabled
     if (config.contains(MMAP_FILE_PATH)) {
         LOG_INFO("StringIndexSort: loading with mmap strategy");
-        auto mmap_impl = std::make_unique<StringIndexSortMmapImpl>();
+        auto mmap_impl = std::make_unique<StringIndexSortMmapImpl>(index_mmap_);
 
         auto mmap_path =
             GetValueFromConfig<std::string>(config, MMAP_FILE_PATH).value();
@@ -486,6 +488,7 @@ StringIndexSort::LoadWithoutAssemble(const BinarySet& binary_set,
     is_built_ = true;
     total_size_ = CalculateTotalSize();
     ComputeByteSize();
+    FinalizeLoadResourceUsage();
 }
 
 const TargetBitmap
@@ -713,7 +716,10 @@ StringIndexSort::PlanLoad(const storage::IndexEntryDirectory& directory,
         AssertInfo(!mmap_path.empty(),
                    "StringIndexSort mmap filepath is empty");
         context->index_data_file = std::make_shared<storage::IndexFileTarget>(
-            mmap_path, StringSortMmapFileSize(context->index_data_bytes), true);
+            mmap_path,
+            StringSortMmapFileSize(context->index_data_bytes),
+            true,
+            index_mmap_);
         plan.entries.push_back(storage::EntryLoadPlan{
             "index_data",
             storage::FileEntryTarget{context->index_data_file,
@@ -740,7 +746,8 @@ StringIndexSort::PlanLoad(const storage::IndexEntryDirectory& directory,
         context->offsets_file = std::make_shared<storage::IndexFileTarget>(
             context->index_data_file->path + "-meta",
             context->offsets_bytes,
-            true);
+            true,
+            index_mmap_);
         plan.entries.push_back(storage::EntryLoadPlan{
             "idx_to_offsets",
             storage::FileEntryTarget{
@@ -773,7 +780,8 @@ StringIndexSort::FinishLoadAsync(IndexLoadPlan& plan, const Config& config) {
     char* new_mmap_meta_data = nullptr;
     auto mmap_meta_guard = folly::makeGuard([&]() {
         if (new_mmap_meta_data != nullptr && new_mmap_meta_data != MAP_FAILED) {
-            munmap(new_mmap_meta_data, context->offsets_file->file_size);
+            this->index_mmap_->Unmap(new_mmap_meta_data,
+                                     context->offsets_file->file_size);
         }
     });
 
@@ -781,23 +789,17 @@ StringIndexSort::FinishLoadAsync(IndexLoadPlan& plan, const Config& config) {
         AssertInfo(context->index_data_file != nullptr &&
                        context->index_data_file->Prepared(),
                    "StringIndexSort index_data mmap target is not prepared");
-        new_impl = std::make_unique<StringIndexSortMmapImpl>();
+        new_impl = std::make_unique<StringIndexSortMmapImpl>(index_mmap_);
         auto* mmap_impl = static_cast<StringIndexSortMmapImpl*>(new_impl.get());
         mmap_impl->SetMmapFilePath(context->index_data_file->path);
         if (context->has_persisted_offsets) {
             AssertInfo(context->offsets_file != nullptr &&
                            context->offsets_file->Prepared(),
                        "StringIndexSort offsets mmap target is not prepared");
-            auto meta_file = File::Open(context->offsets_file->path, O_RDONLY);
-            new_mmap_meta_data =
-                static_cast<char*>(mmap(nullptr,
-                                        context->offsets_file->file_size,
-                                        PROT_READ,
-                                        MAP_PRIVATE,
-                                        meta_file.Descriptor(),
-                                        0));
+
+            new_mmap_meta_data = static_cast<char*>(this->index_mmap_->MapPath(
+                context->offsets_file->path, context->offsets_file->file_size));
             const auto mmap_errno = errno;
-            meta_file.Close();
             if (new_mmap_meta_data == MAP_FAILED) {
                 ThrowInfo(ErrorCode::MmapError,
                           "failed to mmap StringIndexSort idx_to_offsets: {}",
@@ -812,7 +814,8 @@ StringIndexSort::FinishLoadAsync(IndexLoadPlan& plan, const Config& config) {
     } else {
         AssertInfo(context->index_data != nullptr,
                    "StringIndexSort memory target is null");
-        auto memory_impl = std::make_unique<StringIndexSortMmapImpl>();
+        auto memory_impl =
+            std::make_unique<StringIndexSortMmapImpl>(index_mmap_);
         memory_impl->LoadFromBuffer(std::move(*context->index_data),
                                     context->total_num_rows,
                                     new_valid_bitset,
@@ -905,18 +908,19 @@ StringIndexSort::LoadEntries(storage::IndexEntryReader& reader,
 
     if (config.contains(MMAP_FILE_PATH)) {
         LOG_INFO("StringIndexSort::LoadEntries: loading with mmap strategy");
-        auto mmap_impl = std::make_unique<StringIndexSortMmapImpl>();
+        auto mmap_impl = std::make_unique<StringIndexSortMmapImpl>(index_mmap_);
         auto mmap_path =
             GetValueFromConfig<std::string>(config, MMAP_FILE_PATH).value();
         mmap_impl->SetMmapFilePath(mmap_path);
 
         // Stream index_data directly to mmap file
-        std::filesystem::create_directories(
-            std::filesystem::path(mmap_path).parent_path());
+
         auto data_size = reader.GetEntrySize("index_data");
         {
-            auto fw = storage::FileWriter(
+            auto fw = storage::IndexPayloadWriter(
+                index_mmap_,
                 mmap_path,
+                StringSortMmapFileSize(data_size),
                 storage::io::GetPriorityFromLoadPriority(load_priority));
             reader.ReadEntryStream(
                 "index_data",
@@ -939,8 +943,10 @@ StringIndexSort::LoadEntries(storage::IndexEntryReader& reader,
             mmap_meta_filepath_ = mmap_path + "-meta";
             size_t offsets_bytes = get_idx_to_offsets_bytes();
             {
-                auto fw = storage::FileWriter(
+                auto fw = storage::IndexPayloadWriter(
+                    index_mmap_,
                     mmap_meta_filepath_,
+                    offsets_bytes,
                     storage::io::GetPriorityFromLoadPriority(load_priority));
                 size_t written = 0;
                 reader.ReadEntryStream("idx_to_offsets",
@@ -956,21 +962,16 @@ StringIndexSort::LoadEntries(storage::IndexEntryReader& reader,
                 fw.Finish();
             }
             mmap_meta_size_ = offsets_bytes;
-            auto meta_file = File::Open(mmap_meta_filepath_, O_RDONLY);
-            mmap_meta_data_ = static_cast<char*>(mmap(NULL,
-                                                      mmap_meta_size_,
-                                                      PROT_READ,
-                                                      MAP_PRIVATE,
-                                                      meta_file.Descriptor(),
-                                                      0));
+
+            mmap_meta_data_ = static_cast<char*>(this->index_mmap_->MapPath(
+                mmap_meta_filepath_, mmap_meta_size_));
             if (mmap_meta_data_ == MAP_FAILED) {
-                meta_file.Close();
-                remove(mmap_meta_filepath_.c_str());
+                if (!index_mmap_->IsDax())
+                    remove(mmap_meta_filepath_.c_str());
                 ThrowInfo(ErrorCode::MmapError,
                           "failed to mmap idx_to_offsets meta: {}",
                           strerror(errno));
             }
-            meta_file.Close();
 
             idx_to_offsets_ptr_ =
                 reinterpret_cast<const int32_t*>(mmap_meta_data_);
@@ -1002,7 +1003,7 @@ StringIndexSort::LoadEntries(storage::IndexEntryReader& reader,
             memcpy(buf.data() + wo, d, len);
             wo += len;
         });
-        auto mmap_impl = std::make_unique<StringIndexSortMmapImpl>();
+        auto mmap_impl = std::make_unique<StringIndexSortMmapImpl>(index_mmap_);
         mmap_impl->LoadFromBuffer(
             std::move(buf), total_num_rows_, valid_bitset_, idx_to_offsets_);
         idx_to_offsets_ptr_ = idx_to_offsets_.data();
@@ -1641,10 +1642,11 @@ StringIndexSortMemoryImpl::ByteSize() const {
 StringIndexSortMmapImpl::~StringIndexSortMmapImpl() {
     if (mmap_data_ != nullptr && mmap_data_ != MAP_FAILED && mmap_size_ > 0) {
         // Only munmap if actually mmap'd (not heap buffer from LoadFromBuffer)
-        munmap(mmap_data_, mmap_size_);
+        this->index_mmap_->Unmap(mmap_data_, mmap_size_);
     }
     if (!mmap_filepath_.empty()) {
-        unlink(mmap_filepath_.c_str());
+        if (!index_mmap_->IsDax())
+            unlink(mmap_filepath_.c_str());
     }
     // owned_data_ is automatically freed by vector destructor
 }
@@ -1670,15 +1672,15 @@ StringIndexSortMmapImpl::LoadFromData(const uint8_t* data,
                                       std::vector<int32_t>& idx_to_offsets) {
     AssertInfo(!mmap_filepath_.empty(), "mmap filepath is not set");
 
-    std::filesystem::create_directories(
-        std::filesystem::path(mmap_filepath_).parent_path());
-
     auto aligned_size =
         ((data_size + STRING_SORT_ALIGNMENT - 1) / STRING_SORT_ALIGNMENT) *
         STRING_SORT_ALIGNMENT;
     {
-        auto file_writer =
-            storage::FileWriter(mmap_filepath_, storage::io::Priority::MIDDLE);
+        auto file_writer = storage::IndexPayloadWriter(
+            index_mmap_,
+            mmap_filepath_,
+            aligned_size + STRING_SORT_MMAP_INDEX_PADDING,
+            storage::io::Priority::MIDDLE);
         file_writer.Write(data, data_size);
 
         if (aligned_size > data_size) {
@@ -1745,20 +1747,11 @@ StringIndexSortMmapImpl::MmapAndParse(size_t data_size,
         ((data_size + STRING_SORT_ALIGNMENT - 1) / STRING_SORT_ALIGNMENT) *
         STRING_SORT_ALIGNMENT;
 
-    auto fd = open(mmap_filepath_.c_str(), O_RDONLY);
-    if (fd == -1) {
-        ThrowInfo(ErrorCode::FileOpenFailed,
-                  "Failed to open mmap file {}: {}",
-                  mmap_filepath_,
-                  strerror(errno));
-    }
-
     mmap_size_ = aligned_size + STRING_SORT_MMAP_INDEX_PADDING;
     data_size_ = data_size;
-    mmap_data_ = static_cast<char*>(
-        mmap(nullptr, mmap_size_, PROT_READ, MAP_PRIVATE, fd, 0));
+    mmap_data_ =
+        static_cast<char*>(index_mmap_->MapPath(mmap_filepath_, mmap_size_));
     const auto mmap_errno = errno;
-    close(fd);
 
     if (mmap_data_ == MAP_FAILED) {
         ThrowInfo(ErrorCode::MmapError,

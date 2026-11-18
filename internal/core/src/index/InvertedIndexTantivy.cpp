@@ -53,6 +53,7 @@
 #include "nlohmann/json.hpp"
 #include "pb/common.pb.h"
 #include "storage/FileWriter.h"
+#include "storage/IndexPayloadWriter.h"
 #include "storage/IndexEntryReader.h"
 #include "storage/DataCodec.h"
 #include "storage/FileManager.h"
@@ -257,13 +258,22 @@ InvertedIndexTantivy<T>::Load(milvus::tracer::TraceContext ctx,
         GetValueFromConfig<milvus::proto::common::LoadPriority>(
             config, milvus::LOAD_PRIORITY)
             .value_or(milvus::proto::common::LoadPriority::HIGH);
-    disk_file_manager_->CacheIndexToDisk(inverted_index_files, load_priority);
     auto prefix = disk_file_manager_->GetLocalIndexObjectPrefix();
     path_ = prefix;
     auto load_in_mmap =
         GetValueFromConfig<bool>(config, ENABLE_MMAP).value_or(true);
-    wrapper_ = std::make_shared<TantivyIndexWrapper>(
-        prefix.c_str(), load_in_mmap, milvus::index::SetBitsetSealed);
+    if (load_in_mmap && this->index_mmap_->IsDax()) {
+        disk_file_manager_->CacheIndexToDax(
+            inverted_index_files, prefix, load_priority, this->index_mmap_);
+    } else {
+        disk_file_manager_->CacheIndexToDisk(inverted_index_files,
+                                             load_priority);
+    }
+    wrapper_ =
+        std::make_shared<TantivyIndexWrapper>(prefix.c_str(),
+                                              load_in_mmap,
+                                              milvus::index::SetBitsetSealed,
+                                              this->index_mmap_);
 
     if (!load_in_mmap) {
         // the index is loaded in ram, so we can remove files in advance
@@ -273,6 +283,7 @@ InvertedIndexTantivy<T>::Load(milvus::tracer::TraceContext ctx,
     // Count() goes through wrapper_, so sealed finalization must happen after
     // the reader has been constructed rather than in LoadIndexMetas().
     FinalizeSealed(/*release_null_offsets=*/true);
+    this->FinalizeLoadResourceUsage();
 }
 
 template <typename T>
@@ -1035,7 +1046,10 @@ InvertedIndexTantivy<T>::LoadEntries(storage::IndexEntryReader& reader,
     bool has_null = ReadRequiredIndexMeta<bool>(reader.IndexMeta(), "has_null");
 
     path_ = disk_file_manager_->GetLocalIndexObjectPrefix();
-    boost::filesystem::create_directories(path_);
+    const auto load_in_mmap =
+        GetValueFromConfig<bool>(config, ENABLE_MMAP).value_or(true);
+    if (!(load_in_mmap && this->index_mmap_->IsDax()))
+        boost::filesystem::create_directories(path_);
 
     std::vector<std::pair<std::string, std::string>> pairs;
     for (const auto& fn : file_names) {
@@ -1045,8 +1059,32 @@ InvertedIndexTantivy<T>::LoadEntries(storage::IndexEntryReader& reader,
         GetValueFromConfig<milvus::proto::common::LoadPriority>(
             config, milvus::LOAD_PRIORITY)
             .value_or(milvus::proto::common::LoadPriority::HIGH);
-    reader.ReadEntriesStreamToFiles(
-        pairs, storage::io::GetPriorityFromLoadPriority(load_priority));
+    if (load_in_mmap && this->index_mmap_->IsDax()) {
+        IndexLoadPlan plan;
+        auto directory = PlanIndexDirectory(reader.Directory(),
+                                            reader.IndexMeta(),
+                                            disk_file_manager_,
+                                            true,
+                                            plan,
+                                            this->index_mmap_);
+        for (const auto& entry : plan.entries) {
+            const auto& target =
+                std::get<storage::FileEntryTarget>(entry.target);
+            target.staging->Prepare(
+                storage::io::GetPriorityFromLoadPriority(load_priority));
+            size_t offset = 0;
+            reader.ReadEntryStream(
+                entry.name, [&](const uint8_t* data, size_t size) {
+                    target.staging->WriteAt(offset, data, size);
+                    offset += size;
+                });
+            target.staging->Finish();
+        }
+        plan.Commit();
+    } else {
+        reader.ReadEntriesStreamToFiles(
+            pairs, storage::io::GetPriorityFromLoadPriority(load_priority));
+    }
 
     if (has_null) {
         auto null_entry = reader.ReadEntry(INDEX_NULL_OFFSET_FILE_NAME);
@@ -1056,10 +1094,11 @@ InvertedIndexTantivy<T>::LoadEntries(storage::IndexEntryReader& reader,
                                     null_entry.data.size());
     }
 
-    auto load_in_mmap =
-        GetValueFromConfig<bool>(config, ENABLE_MMAP).value_or(true);
-    wrapper_ = std::make_shared<TantivyIndexWrapper>(
-        path_.c_str(), load_in_mmap, milvus::index::SetBitsetSealed);
+    wrapper_ =
+        std::make_shared<TantivyIndexWrapper>(path_.c_str(),
+                                              load_in_mmap,
+                                              milvus::index::SetBitsetSealed,
+                                              this->index_mmap_);
 
     if (!load_in_mmap) {
         disk_file_manager_->RemoveIndexFiles();
@@ -1087,8 +1126,13 @@ InvertedIndexTantivy<T>::PlanLoad(const storage::IndexEntryDirectory& directory,
         GetValueFromConfig<bool>(config, ENABLE_MMAP).value_or(true);
     IndexLoadPlan plan;
     plan.load_context = context;
-    context->directory = PlanIndexDirectory(
-        directory, metadata, disk_file_manager_, context->load_in_mmap, plan);
+    context->directory =
+        PlanIndexDirectory(directory,
+                           metadata,
+                           disk_file_manager_,
+                           context->load_in_mmap,
+                           plan,
+                           context->load_in_mmap ? this->index_mmap_ : nullptr);
 
     if (!context->has_null) {
         return plan;
@@ -1133,7 +1177,8 @@ InvertedIndexTantivy<T>::FinishLoadAsync(IndexLoadPlan& plan,
     auto new_wrapper =
         std::make_shared<TantivyIndexWrapper>(context->directory->path.c_str(),
                                               context->load_in_mmap,
-                                              milvus::index::SetBitsetSealed);
+                                              milvus::index::SetBitsetSealed,
+                                              this->index_mmap_);
     std::vector<size_t> new_null_offsets;
     if (context->has_null) {
         AssertInfo(context->null_offsets != nullptr,

@@ -42,6 +42,7 @@ type BinlogSaver interface {
 type ResourceUsage struct {
 	MemorySize         uint64
 	DiskSize           uint64
+	DaxSize            uint64
 	MmapFieldCount     int
 	FieldGpuMemorySize []uint64
 }

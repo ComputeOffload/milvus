@@ -62,12 +62,14 @@ class ScalarIndexSort : public ScalarIndex<T> {
 
     ~ScalarIndexSort() {
         if (is_mmap_ && mmap_data_ != nullptr && mmap_data_ != MAP_FAILED) {
-            munmap(mmap_data_, mmap_size_);
-            unlink(mmap_filepath_.c_str());
+            this->index_mmap_->Unmap(mmap_data_, mmap_size_);
+            if (!this->index_mmap_->IsDax())
+                unlink(mmap_filepath_.c_str());
         }
         if (mmap_meta_data_ != nullptr && mmap_meta_data_ != MAP_FAILED) {
-            munmap(mmap_meta_data_, mmap_meta_size_);
-            unlink(mmap_meta_filepath_.c_str());
+            this->index_mmap_->Unmap(mmap_meta_data_, mmap_meta_size_);
+            if (!this->index_mmap_->IsDax())
+                unlink(mmap_meta_filepath_.c_str());
         }
     }
 

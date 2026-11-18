@@ -68,11 +68,13 @@ struct IndexDirectoryLoadContext {
 };
 
 inline std::shared_ptr<IndexDirectoryLoadContext>
-PlanIndexDirectory(const storage::IndexEntryDirectory& directory,
-                   const nlohmann::json& metadata,
-                   const std::shared_ptr<storage::DiskFileManagerImpl>& manager,
-                   bool retain_on_success,
-                   IndexLoadPlan& plan) {
+PlanIndexDirectory(
+    const storage::IndexEntryDirectory& directory,
+    const nlohmann::json& metadata,
+    const std::shared_ptr<storage::DiskFileManagerImpl>& manager,
+    bool retain_on_success,
+    IndexLoadPlan& plan,
+    std::shared_ptr<storage::IndexMmapStorage> storage = nullptr) {
     AssertInfo(manager != nullptr, "Directory load requires DiskFileManager");
     auto context = std::make_shared<IndexDirectoryLoadContext>();
     const auto file_names =
@@ -96,14 +98,17 @@ PlanIndexDirectory(const storage::IndexEntryDirectory& directory,
         }
     }
     context->path = manager->GetLocalIndexObjectPrefix();
-    context->lease.emplace(manager->AcquireLocalDirWriteLease(context->path));
-    context->manager = manager;
+    if (!(storage && storage->IsDax())) {
+        context->lease.emplace(
+            manager->AcquireLocalDirWriteLease(context->path));
+        context->manager = manager;
+    }
     context->files.reserve(file_names.size());
     plan.entries.reserve(plan.entries.size() + file_names.size());
     for (const auto& name : file_names) {
         const auto size = directory.At(name).plaintext_size;
         auto file = std::make_shared<storage::IndexFileTarget>(
-            context->path + "/" + name, size, retain_on_success);
+            context->path + "/" + name, size, retain_on_success, storage);
         context->files.push_back(file);
         plan.entries.push_back({name, storage::FileEntryTarget{file, 0, size}});
     }

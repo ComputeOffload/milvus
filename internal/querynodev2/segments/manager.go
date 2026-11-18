@@ -32,6 +32,7 @@ import (
 	"go.uber.org/atomic"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/pkg/v3/eventlog"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -93,7 +94,7 @@ type SegmentManager interface {
 	// Put puts the given segments in,
 	// and increases the ref count of the corresponding collection,
 	// dup segments will not increase the ref count
-	Put(ctx context.Context, segmentType SegmentType, segments ...Segment)
+	Put(ctx context.Context, segmentType SegmentType, segments ...Segment) error
 	UpdateBy(action SegmentAction, filters ...SegmentFilter) int
 	RangeBy(visitor SegmentVisitor, filters ...SegmentFilter)
 	CountBy(filters ...SegmentFilter) int
@@ -299,6 +300,7 @@ func newSegments() segments {
 
 // Manager manages all collections and segments
 type segmentManager struct {
+	publicationMu  sync.Mutex
 	globalSegments segments
 	secondaryIndex secondarySegmentIndex
 
@@ -310,7 +312,6 @@ type segmentManager struct {
 
 	// logicalResource is the logical resource usage for all loaded segments of this querynode segment manager,
 	// which is to avoid memory and disk pressure when loading too many segments after eviction is enabled.
-	// only MemorySize and DiskSize are used, other fields are ignored.
 	logicalResource     ResourceUsage
 	logicalResourceLock sync.Mutex
 
@@ -334,6 +335,7 @@ func (mgr *segmentManager) AddLogicalResource(usage ResourceUsage) {
 
 	mgr.logicalResource.MemorySize += usage.MemorySize
 	mgr.logicalResource.DiskSize += usage.DiskSize
+	mgr.logicalResource.DaxSize += usage.DaxSize
 }
 
 func (mgr *segmentManager) SubLogicalResource(usage ResourceUsage) {
@@ -353,6 +355,11 @@ func (mgr *segmentManager) SubLogicalResource(usage ResourceUsage) {
 		mlog.Warn(context.TODO(), "Logical disk size would be negative, setting to 0")
 	} else {
 		mgr.logicalResource.DiskSize -= usage.DiskSize
+	}
+	if mgr.logicalResource.DaxSize < usage.DaxSize {
+		mgr.logicalResource.DaxSize = 0
+	} else {
+		mgr.logicalResource.DaxSize -= usage.DaxSize
 	}
 }
 
@@ -402,44 +409,55 @@ func (mgr *segmentManager) put(ctx context.Context, segmentType SegmentType, seg
 	mgr.secondaryIndex.Put(ctx, segmentType, segment)
 }
 
-func (mgr *segmentManager) Put(ctx context.Context, segmentType SegmentType, segments ...Segment) {
-	var replacedSegment []Segment
-
-	for _, segment := range segments {
-		oldSegment, ok := mgr.globalSegments.GetWithType(segment.ID(), segmentType)
-		if ok {
-			if oldSegment.Version() >= segment.Version() {
-				mlog.Warn(ctx, "Invalid segment distribution changed, skip it",
-					mlog.FieldSegmentID(segment.ID()),
-					mlog.Int64("oldVersion", oldSegment.Version()),
-					mlog.Int64("newVersion", segment.Version()),
-				)
-				// delete redundant segment
-				segment.Release(ctx)
-				continue
-			}
-			replacedSegment = append(replacedSegment, oldSegment)
+// Put consumes all supplied segments on success (including redundant versions).
+// On admission failure it consumes none; the caller must release them.
+func (mgr *segmentManager) Put(ctx context.Context, segmentType SegmentType, segments ...Segment) error {
+	var replaced, redundant, published []Segment
+	err := func() error {
+		mgr.publicationMu.Lock()
+		defer mgr.publicationMu.Unlock()
+		release, err := initcore.AcquireMmapPublication()
+		if err != nil {
+			return err
 		}
-
-		mgr.put(ctx, segmentType, segment)
-
+		defer release()
+		for _, segment := range segments {
+			old, ok := mgr.globalSegments.GetWithType(segment.ID(), segmentType)
+			if ok {
+				if old.Version() >= segment.Version() {
+					redundant = append(redundant, segment)
+					continue
+				}
+				replaced = append(replaced, old)
+			}
+			mgr.put(ctx, segmentType, segment)
+			published = append(published, segment)
+		}
+		return nil
+	}()
+	if err != nil {
+		return err
+	}
+	for _, segment := range redundant {
+		mlog.Warn(ctx, "Invalid segment distribution changed, skip it",
+			mlog.FieldSegmentID(segment.ID()), mlog.Int64("newVersion", segment.Version()))
+		segment.Release(ctx)
+	}
+	for _, segment := range published {
 		eventlog.Record(eventlog.NewRawEvt(eventlog.Level_Info, fmt.Sprintf("Segment %d[%d] loaded", segment.ID(), segment.Collection())))
 		metrics.QueryNodeNumSegments.WithLabelValues(
-			paramtable.GetStringNodeID(),
-			fmt.Sprint(segment.Collection()),
-			segment.Type().String(),
-			segment.Level().String(),
+			paramtable.GetStringNodeID(), fmt.Sprint(segment.Collection()),
+			segment.Type().String(), segment.Level().String(),
 		).Inc()
 	}
-
-	// release replaced segment
-	if len(replacedSegment) > 0 {
+	if len(replaced) > 0 {
 		go func() {
-			for _, segment := range replacedSegment {
+			for _, segment := range replaced {
 				mgr.release(ctx, segment)
 			}
 		}()
 	}
+	return nil
 }
 
 func (mgr *segmentManager) UpdateBy(action SegmentAction, filters ...SegmentFilter) int {

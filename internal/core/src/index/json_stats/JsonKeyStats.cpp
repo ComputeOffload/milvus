@@ -82,6 +82,7 @@
 #include "storage/LocalChunkManagerSingleton.h"
 #include "storage/MemFileManagerImpl.h"
 #include "storage/MmapManager.h"
+#include "storage/MmapResourceUsage.h"
 #include "storage/ThreadPools.h"
 #include "storage/Types.h"
 #include "storage/Util.h"
@@ -1547,6 +1548,21 @@ JsonKeyStats::LoadMetaFile(const std::string& local_meta_file_path) {
         field_id_);
 }
 
+void
+JsonKeyStats::LoadMetaFromStorage(const std::string& meta_file_path) {
+    auto source = disk_file_manager_->GetChunkManager();
+    const auto bytes = source->Size(meta_file_path);
+
+    std::string content(bytes, '\0');
+    if (source->Read(meta_file_path, content.data(), bytes) != bytes) {
+        ThrowInfo(FileReadFailed,
+                  "short JSON stats metadata read: {}",
+                  meta_file_path);
+    }
+
+    key_field_map_ = JsonStatsMeta::DeserializeToKeyFieldMap(content);
+}
+
 BinarySet
 JsonKeyStats::Serialize(const Config& config) {
     return BinarySet();
@@ -2268,9 +2284,13 @@ JsonKeyStats::Load(milvus::tracer::TraceContext ctx, const Config& config) {
             meta_files.size(),
             segment_id_,
             field_id_);
-        auto local_meta_file = disk_file_manager_->CacheJsonStatsMetaToDisk(
-            meta_files[0], load_priority_);
-        LoadMetaFile(local_meta_file);
+        if (enable_mmap && storage::UsesDaxMmap()) {
+            LoadMetaFromStorage(meta_files[0]);
+        } else {
+            auto local_meta_file = disk_file_manager_->CacheJsonStatsMetaToDisk(
+                meta_files[0], load_priority_);
+            LoadMetaFile(local_meta_file);
+        }
     }
 
     // load shredding data (files are already absolute paths)

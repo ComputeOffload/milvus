@@ -373,7 +373,7 @@ func (node *QueryNode) searchChannel(ctx context.Context, req *querypb.SearchReq
 		mlog.Int64("nq", req.GetReq().GetNq()),
 	)
 
-	if err := node.lifetime.Add(merr.IsHealthy); err != nil {
+	if err := node.addQueryReadiness(); err != nil {
 		return nil, err
 	}
 	defer node.lifetime.Done()

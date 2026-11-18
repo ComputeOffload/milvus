@@ -15,6 +15,7 @@
 #include "cachinglayer/Translator.h"
 #include "common/resource_c.h"
 #include "index/Index.h"
+#include "index/IndexResourceUsage.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 
 namespace milvus::segcore::storagev1translator {
@@ -60,6 +61,9 @@ class SealedIndexTranslator
     }
 
  private:
+    index::IndexLoadResourceUsage
+    EstimateResourceUsage() const;
+
     struct IndexLoadInfo {
         bool enable_mmap;
         std::string mmap_dir_path;

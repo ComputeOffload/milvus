@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <limits>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
@@ -33,6 +34,7 @@
 #include "storage/ThreadPools.h"
 
 namespace milvus::storage {
+class IndexMmapStorage;
 
 class DiskFileManagerImpl : public FileManagerImpl {
  private:
@@ -170,6 +172,19 @@ class DiskFileManagerImpl : public FileManagerImpl {
     }
 
     void
+    CacheIndexToDax(const std::vector<std::string>& remote_files,
+                    const std::string& prefix,
+                    milvus::proto::common::LoadPriority priority,
+                    const std::shared_ptr<IndexMmapStorage>& storage);
+
+    std::optional<std::vector<uint8_t>>
+    ReadIndexFileToMemory(
+        const std::vector<std::string>& remote_files,
+        const std::string& file_name,
+        milvus::proto::common::LoadPriority priority,
+        size_t max_bytes = std::numeric_limits<size_t>::max());
+
+    void
     CacheIndexToDisk(const std::vector<std::string>& remote_files,
                      milvus::proto::common::LoadPriority priority);
 
@@ -273,10 +288,12 @@ class DiskFileManagerImpl : public FileManagerImpl {
                         get_remote_path) noexcept;
 
     void
-    CacheIndexToDiskInternal(const std::vector<std::string>& remote_files,
-                             const std::string& local_index_prefix,
-                             milvus::proto::common::LoadPriority priority =
-                                 milvus::proto::common::LoadPriority::HIGH);
+    CacheIndexToDiskInternal(
+        const std::vector<std::string>& remote_files,
+        const std::string& local_index_prefix,
+        milvus::proto::common::LoadPriority priority =
+            milvus::proto::common::LoadPriority::HIGH,
+        std::shared_ptr<IndexMmapStorage> storage = nullptr);
 
     template <typename DataType>
     std::string

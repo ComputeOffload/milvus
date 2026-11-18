@@ -34,6 +34,7 @@
 #include "common/VectorArray.h"
 #include "folly/FBVector.h"
 #include "knowhere/sparse_utils.h"
+#include "storage/MmapBackend.h"
 #include "sys/mman.h"
 
 namespace milvus {
@@ -48,8 +49,18 @@ class ChunkMmapGuard {
         : mmap_ptr_(mmap_ptr), mmap_size_(mmap_size), file_path_(file_path) {
     }
 
+    explicit ChunkMmapGuard(storage::MmapMemoryView memory)
+        : mmap_ptr_(reinterpret_cast<char*>(memory.data())),
+          mmap_size_(memory.size()),
+          memory_(std::move(memory)) {
+        AssertInfo(memory_.backend() == storage::MmapBackendKind::Dax,
+                   "owned chunk region must be DAX");
+        AssertInfo(memory_.data() == nullptr || memory_.has_owner(),
+                   "DAX chunk payload must retain its allocation owner");
+    }
+
     ~ChunkMmapGuard() {
-        if (mmap_ptr_ != nullptr) {
+        if (mmap_ptr_ != nullptr && !memory_.has_owner()) {
             munmap(mmap_ptr_, mmap_size_);
         }
         if (!file_path_.empty()) {
@@ -67,10 +78,16 @@ class ChunkMmapGuard {
         return !file_path_.empty();
     }
 
+    bool
+    is_dax_backed() const {
+        return memory_.backend() == storage::MmapBackendKind::Dax;
+    }
+
  private:
     char* mmap_ptr_;
     size_t mmap_size_;
     const std::string file_path_;
+    storage::MmapMemoryView memory_;
 };
 
 class Chunk {
@@ -98,6 +115,9 @@ class Chunk {
 
     cachinglayer::ResourceUsage
     CellByteSize() const {
+        if (chunk_mmap_guard_ && chunk_mmap_guard_->is_dax_backed()) {
+            return cachinglayer::ResourceUsage(0, 0, static_cast<int64_t>(size_));
+        }
         if (chunk_mmap_guard_ && chunk_mmap_guard_->is_file_backed()) {
             return cachinglayer::ResourceUsage(0, static_cast<int64_t>(size_));
         }

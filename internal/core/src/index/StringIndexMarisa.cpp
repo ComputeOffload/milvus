@@ -60,6 +60,7 @@
 #include "nlohmann/json.hpp"
 #include "pb/common.pb.h"
 #include "storage/FileWriter.h"
+#include "storage/IndexPayloadWriter.h"
 #include "storage/LocalChunkManager.h"
 #include "storage/IndexEntryReader.h"
 #include "storage/IndexEntryWriter.h"
@@ -377,16 +378,27 @@ StringIndexMarisa::LoadWithoutAssemble(const BinarySet& set,
             .value_or(milvus::proto::common::LoadPriority::HIGH);
 
     {
-        auto file_writer = storage::FileWriter(
-            file_name, storage::io::GetPriorityFromLoadPriority(load_priority));
+        auto file_writer = storage::IndexPayloadWriter(
+            config.contains(MMAP_FILE_PATH) ? index_mmap_ : nullptr,
+            file_name,
+            len,
+            storage::io::GetPriorityFromLoadPriority(load_priority));
         file_writer.Write(index->data.get(), len);
         file_writer.Finish();
     }
 
     if (config.contains(MMAP_FILE_PATH)) {
-        auto trie_file_raii = std::make_unique<MmapFileRAII>(file_name);
+        auto trie_file_raii =
+            std::make_unique<MmapFileRAII>(file_name, !index_mmap_->IsDax());
         try {
-            trie_.mmap(file_name.c_str());
+            if (index_mmap_->IsDax()) {
+                auto memory = index_mmap_->GetPayload(file_name);
+                index_mmap_->RemovePayload(file_name);
+                trie_.map(memory.data(), memory.size());
+                trie_memory_ = std::move(memory);
+            } else {
+                trie_.mmap(file_name.c_str());
+            }
         } catch (const marisa::Exception& e) {
             ThrowInfo(
                 ClassifyMarisaError(
@@ -429,6 +441,7 @@ StringIndexMarisa::LoadWithoutAssemble(const BinarySet& set,
     built_ = true;
     total_size_ = CalculateTotalSize();
     ComputeByteSize();
+    FinalizeLoadResourceUsage();
 }
 
 void
@@ -993,7 +1006,10 @@ StringIndexMarisa::PlanLoad(const storage::IndexEntryDirectory& directory,
 
     auto trie_bytes = directory.At(MARISA_TRIE_INDEX).plaintext_size;
     context->trie_file = std::make_shared<storage::IndexFileTarget>(
-        context->file_name, trie_bytes, context->is_mmap);
+        context->file_name,
+        trie_bytes,
+        context->is_mmap,
+        context->is_mmap ? index_mmap_ : nullptr);
 
     context->str_ids_bytes = directory.At(MARISA_STR_IDS).plaintext_size;
     ValidateMarisaEntryElementSize(
@@ -1066,7 +1082,10 @@ StringIndexMarisa::PlanLoad(const storage::IndexEntryDirectory& directory,
 
     if (context->is_mmap) {
         context->str_ids_file = std::make_shared<storage::IndexFileTarget>(
-            context->file_name + ".str_ids", context->str_ids_bytes, true);
+            context->file_name + ".str_ids",
+            context->str_ids_bytes,
+            true,
+            index_mmap_);
         plan.entries.push_back(storage::EntryLoadPlan{
             MARISA_STR_IDS,
             storage::FileEntryTarget{
@@ -1105,7 +1124,7 @@ StringIndexMarisa::PlanLoad(const storage::IndexEntryDirectory& directory,
         auto csr_file_size =
             context->csr_offsets_file_offset + context->csr_offsets_bytes;
         context->csr_file = std::make_shared<storage::IndexFileTarget>(
-            context->file_name + ".csr", csr_file_size, true);
+            context->file_name + ".csr", csr_file_size, true, index_mmap_);
         plan.entries.push_back(storage::EntryLoadPlan{
             MARISA_CSR_INDEX,
             storage::FileEntryTarget{
@@ -1143,12 +1162,20 @@ StringIndexMarisa::FinishLoadAsync(IndexLoadPlan& plan, const Config& config) {
     AssertInfo(context != nullptr,
                "StringIndexMarisa FinishLoadAsync context is null");
 
+    storage::MmapMemoryView new_trie_memory;
     marisa::Trie new_trie;
     try {
         if (context->is_mmap) {
-            context->trie_cleanup =
-                std::make_unique<MmapFileRAII>(context->trie_file->path);
-            new_trie.mmap(context->trie_file->path.c_str());
+            context->trie_cleanup = std::make_unique<MmapFileRAII>(
+                context->trie_file->path, !index_mmap_->IsDax());
+            if (index_mmap_->IsDax()) {
+                new_trie_memory =
+                    index_mmap_->GetPayload(context->trie_file->path);
+                index_mmap_->RemovePayload(context->trie_file->path);
+                new_trie.map(new_trie_memory.data(), new_trie_memory.size());
+            } else {
+                new_trie.mmap(context->trie_file->path.c_str());
+            }
         } else {
             auto trie_file = File::Open(context->trie_file->path, O_RDONLY);
             new_trie.read(trie_file.Descriptor());
@@ -1168,12 +1195,14 @@ StringIndexMarisa::FinishLoadAsync(IndexLoadPlan& plan, const Config& config) {
     auto str_ids_mmap_guard = folly::makeGuard([&]() {
         if (new_str_ids_mmap_data != nullptr &&
             new_str_ids_mmap_data != MAP_FAILED) {
-            munmap(new_str_ids_mmap_data, context->str_ids_bytes);
+            this->index_mmap_->Unmap(new_str_ids_mmap_data,
+                                     context->str_ids_bytes);
         }
     });
     auto csr_mmap_guard = folly::makeGuard([&]() {
         if (new_csr_mmap_data != nullptr && new_csr_mmap_data != MAP_FAILED) {
-            munmap(new_csr_mmap_data, context->csr_file->file_size);
+            this->index_mmap_->Unmap(new_csr_mmap_data,
+                                     context->csr_file->file_size);
         }
     });
     std::vector<int64_t> new_str_ids;
@@ -1181,17 +1210,12 @@ StringIndexMarisa::FinishLoadAsync(IndexLoadPlan& plan, const Config& config) {
     std::vector<uint32_t> new_csr_offsets;
 
     if (context->is_mmap) {
-        context->str_ids_cleanup =
-            std::make_unique<MmapFileRAII>(context->str_ids_file->path);
-        auto file = File::Open(context->str_ids_file->path, O_RDONLY);
-        new_str_ids_mmap_data = static_cast<char*>(mmap(nullptr,
-                                                        context->str_ids_bytes,
-                                                        PROT_READ,
-                                                        MAP_PRIVATE,
-                                                        file.Descriptor(),
-                                                        0));
+        context->str_ids_cleanup = std::make_unique<MmapFileRAII>(
+            context->str_ids_file->path, !index_mmap_->IsDax());
+
+        new_str_ids_mmap_data = static_cast<char*>(this->index_mmap_->MapPath(
+            context->str_ids_file->path, context->str_ids_bytes));
         const auto mmap_errno = errno;
-        file.Close();
         if (new_str_ids_mmap_data == MAP_FAILED) {
             ThrowInfo(ErrorCode::MmapError,
                       "failed to mmap marisa str_ids: {}",
@@ -1215,18 +1239,13 @@ StringIndexMarisa::FinishLoadAsync(IndexLoadPlan& plan, const Config& config) {
                       context->csr_num_keys);
         }
         if (context->is_mmap) {
-            context->csr_cleanup =
-                std::make_unique<MmapFileRAII>(context->csr_file->path);
-            auto file = File::Open(context->csr_file->path, O_RDONLY);
+            context->csr_cleanup = std::make_unique<MmapFileRAII>(
+                context->csr_file->path, !index_mmap_->IsDax());
+
             auto csr_size = context->csr_file->file_size;
-            new_csr_mmap_data = static_cast<char*>(mmap(nullptr,
-                                                        csr_size,
-                                                        PROT_READ,
-                                                        MAP_PRIVATE,
-                                                        file.Descriptor(),
-                                                        0));
+            new_csr_mmap_data = static_cast<char*>(
+                this->index_mmap_->MapPath(context->csr_file->path, csr_size));
             const auto mmap_errno = errno;
-            file.Close();
             if (new_csr_mmap_data == MAP_FAILED) {
                 ThrowInfo(ErrorCode::MmapError,
                           "failed to mmap marisa CSR: {}",
@@ -1240,6 +1259,8 @@ StringIndexMarisa::FinishLoadAsync(IndexLoadPlan& plan, const Config& config) {
 
     config_ = config;
     trie_.swap(new_trie);
+    new_trie.clear();
+    trie_memory_ = std::move(new_trie_memory);
 
     str_ids_size_ = new_str_ids_size;
     if (context->is_mmap) {
@@ -1301,7 +1322,8 @@ StringIndexMarisa::LoadEntries(storage::IndexEntryReader& reader,
     std::string tmp_dir =
         local_cm ? local_cm->GetRootPath() : std::string("/tmp");
     std::error_code ec;
-    std::filesystem::create_directories(tmp_dir, ec);
+    if (!(config.contains(MMAP_FILE_PATH) && index_mmap_->IsDax()))
+        std::filesystem::create_directories(tmp_dir, ec);
     if (!(!ec)) {
         ThrowInfo(ErrorCode::FileCreateFailed,
                   "failed to create string index temp directory: {}, error: {}",
@@ -1319,8 +1341,11 @@ StringIndexMarisa::LoadEntries(storage::IndexEntryReader& reader,
 
     // Stream trie entry directly to temp file (no full-size temp buffer)
     {
-        auto file_writer = storage::FileWriter(
-            file_name, storage::io::GetPriorityFromLoadPriority(load_priority));
+        auto file_writer = storage::IndexPayloadWriter(
+            config.contains(MMAP_FILE_PATH) ? index_mmap_ : nullptr,
+            file_name,
+            reader.GetEntrySize(MARISA_TRIE_INDEX),
+            storage::io::GetPriorityFromLoadPriority(load_priority));
         reader.ReadEntryStream(MARISA_TRIE_INDEX,
                                [&](const uint8_t* data, size_t len) {
                                    file_writer.Write(data, len);
@@ -1329,9 +1354,17 @@ StringIndexMarisa::LoadEntries(storage::IndexEntryReader& reader,
     }
 
     if (config.contains(MMAP_FILE_PATH)) {
-        auto trie_file_raii = std::make_unique<MmapFileRAII>(file_name);
+        auto trie_file_raii =
+            std::make_unique<MmapFileRAII>(file_name, !index_mmap_->IsDax());
         try {
-            trie_.mmap(file_name.c_str());
+            if (index_mmap_->IsDax()) {
+                auto memory = index_mmap_->GetPayload(file_name);
+                index_mmap_->RemovePayload(file_name);
+                trie_.map(memory.data(), memory.size());
+                trie_memory_ = std::move(memory);
+            } else {
+                trie_.mmap(file_name.c_str());
+            }
         } catch (const marisa::Exception& e) {
             ThrowInfo(
                 ClassifyMarisaError(
@@ -1368,8 +1401,10 @@ StringIndexMarisa::LoadEntries(storage::IndexEntryReader& reader,
         // mmap path: stream to disk file, then mmap
         auto str_ids_path = file_name + ".str_ids";
         {
-            auto fw = storage::FileWriter(
+            auto fw = storage::IndexPayloadWriter(
+                index_mmap_,
                 str_ids_path,
+                str_ids_bytes,
                 storage::io::GetPriorityFromLoadPriority(load_priority));
             size_t written = 0;
             reader.ReadEntryStream(MARISA_STR_IDS,
@@ -1386,21 +1421,15 @@ StringIndexMarisa::LoadEntries(storage::IndexEntryReader& reader,
             }
             fw.Finish();
         }
-        auto str_ids_file_raii = std::make_unique<MmapFileRAII>(str_ids_path);
-        auto str_ids_file = File::Open(str_ids_path, O_RDONLY);
-        auto* mapped = mmap(NULL,
-                            str_ids_bytes,
-                            PROT_READ,
-                            MAP_PRIVATE,
-                            str_ids_file.Descriptor(),
-                            0);
+        auto str_ids_file_raii =
+            std::make_unique<MmapFileRAII>(str_ids_path, !index_mmap_->IsDax());
+
+        auto* mapped = this->index_mmap_->MapPath(str_ids_path, str_ids_bytes);
         if (mapped == MAP_FAILED) {
-            str_ids_file.Close();
             ThrowInfo(ErrorCode::MmapError,
                       "failed to mmap str_ids: {}",
                       strerror(errno));
         }
-        str_ids_file.Close();
         str_ids_mmap_data_ = static_cast<char*>(mapped);
         str_ids_mmap_size_ = str_ids_bytes;
         str_ids_mmap_raii_ = std::move(str_ids_file_raii);
@@ -1495,8 +1524,10 @@ StringIndexMarisa::LoadEntries(storage::IndexEntryReader& reader,
             auto csr_path = file_name + ".csr";
 
             {
-                auto fw = storage::FileWriter(
+                auto fw = storage::IndexPayloadWriter(
+                    index_mmap_,
                     csr_path,
+                    idx_bytes + off_bytes,
                     storage::io::GetPriorityFromLoadPriority(load_priority));
                 size_t written = 0;
                 reader.ReadEntryStream(MARISA_CSR_INDEX,
@@ -1519,22 +1550,16 @@ StringIndexMarisa::LoadEntries(storage::IndexEntryReader& reader,
                 fw.Finish();
             }
 
-            auto csr_file_raii = std::make_unique<MmapFileRAII>(csr_path);
+            auto csr_file_raii =
+                std::make_unique<MmapFileRAII>(csr_path, !index_mmap_->IsDax());
             csr_mmap_size_ = idx_bytes + off_bytes;
-            auto csr_file = File::Open(csr_path, O_RDONLY);
-            auto* mapped = mmap(NULL,
-                                csr_mmap_size_,
-                                PROT_READ,
-                                MAP_PRIVATE,
-                                csr_file.Descriptor(),
-                                0);
+
+            auto* mapped = this->index_mmap_->MapPath(csr_path, csr_mmap_size_);
             if (mapped == MAP_FAILED) {
-                csr_file.Close();
                 ThrowInfo(ErrorCode::MmapError,
                           "failed to mmap CSR: {}",
                           strerror(errno));
             }
-            csr_file.Close();
             csr_mmap_data_ = static_cast<char*>(mapped);
             csr_mmap_raii_ = std::move(csr_file_raii);
 

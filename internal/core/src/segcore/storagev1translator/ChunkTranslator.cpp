@@ -9,6 +9,7 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#include "storage/MmapResourceUsage.h"
 #include "segcore/storagev1translator/ChunkTranslator.h"
 
 #include <filesystem>
@@ -24,6 +25,7 @@
 #include "common/SystemProperty.h"
 #include "segcore/Utils.h"
 #include "storage/ThreadPools.h"
+#include "storage/MmapManager.h"
 #include "mmap/Types.h"
 
 namespace milvus::segcore::storagev1translator {
@@ -86,7 +88,7 @@ ChunkTranslator::ChunkTranslator(
       mmap_populate_(mmap_populate),
       file_infos_(std::move(file_infos)),
       mmap_dir_path_(field_data_info.mmap_dir_path),
-      meta_(use_mmap ? milvus::cachinglayer::StorageType::DISK
+      meta_(use_mmap ? milvus::storage::MmapStorageType()
                      : milvus::cachinglayer::StorageType::MEMORY,
             milvus::cachinglayer::CellIdMappingMode::IDENTICAL,
             milvus::segcore::getCellDataType(
@@ -102,6 +104,8 @@ ChunkTranslator::ChunkTranslator(
             field_data_info.shard),
       writeback_mode_(writeback_mode),
       load_priority_(load_priority) {
+    meta_.publication_gate =
+        storage::MmapManager::GetInstance().GetPublicationGate();
     AssertInfo(!SystemProperty::Instance().IsSystem(FieldId(field_id_)),
                "ChunkTranslator not supported for system field");
     meta_.num_rows_until_chunk_.push_back(0);
@@ -145,7 +149,8 @@ ChunkTranslator::estimated_byte_size_of_cell(
     int64_t memory_size = file_infos_[cid].memory_size;
     if (use_mmap_) {
         // For mmap, the memory is counted as disk usage
-        return {{0, memory_size}, {memory_size * 2, memory_size}};
+        return {milvus::storage::MmapPayloadUsage(memory_size),
+                {memory_size * 2, milvus::storage::UsesDaxMmap() ? 0 : memory_size}};
     } else {
         // For non-mmap, the memory is counted as memory usage
         return {{memory_size, 0}, {memory_size, 0}};
@@ -195,18 +200,21 @@ ChunkTranslator::get_cells(
                 read_single_column_batches(r->reader);
             chunk = create_chunk(field_meta_, array_vec);
         } else {
+            auto dax_allocator =
+                storage::MmapManager::GetInstance().GetDaxAllocator();
             // we don't know the resulting file size beforehand, thus using a separate file for each chunk.
             auto filepath =
                 std::filesystem::path(mmap_dir_path_) /
                 fmt::format("seg_{}_fid_{}_{}", segment_id_, field_id_, cid);
-            std::filesystem::create_directories(
-                std::filesystem::path(mmap_dir_path_));
-
-            LOG_INFO("segment {} mmaping field {} chunk {} to path {}",
-                     segment_id_,
-                     field_id_,
-                     cid,
-                     filepath.string());
+            if (!dax_allocator) {
+                std::filesystem::create_directories(
+                    std::filesystem::path(mmap_dir_path_));
+                LOG_INFO("segment {} mmaping field {} chunk {} to path {}",
+                         segment_id_,
+                         field_id_,
+                         cid,
+                         filepath.string());
+            }
 
             std::shared_ptr<milvus::ArrowDataWrapper> r;
             bool popped = channel->pop(r);
@@ -218,11 +226,13 @@ ChunkTranslator::get_cells(
                                  mmap_populate_,
                                  filepath.string(),
                                  load_priority_,
-                                 writeback_mode_);
+                                 writeback_mode_,
+                                 dax_allocator);
         }
         cells.emplace_back(cid, std::move(chunk));
     }
 
+    storage::MmapManager::GetInstance().CheckHealthy();
     return cells;
 }
 

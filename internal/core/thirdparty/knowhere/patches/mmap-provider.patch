@@ -1,0 +1,1937 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 99de3326..c6bf5915 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -136,7 +136,9 @@ endif()
+ 
+ include(cmake/utils/platform_check.cmake)
+ include(cmake/utils/compile_flags.cmake)
+-find_package(milvus-common REQUIRED)
++if(NOT TARGET milvus-common::milvus-common)
++    find_package(milvus-common REQUIRED)
++endif()
+ include(cmake/libs/libhnsw.cmake)
+ include(cmake/libs/libfaiss.cmake)
+ 
+diff --git a/include/knowhere/adaptive_store.h b/include/knowhere/adaptive_store.h
+index d37610b7..18a6ef7c 100644
+--- a/include/knowhere/adaptive_store.h
++++ b/include/knowhere/adaptive_store.h
+@@ -78,7 +78,7 @@ class AdaptiveStore {
+         std::vector<T> values(key_count, kInvalidValue);
+         FillValues(keys, value_count, 0, key_count, 0, values);
+         if (type_ == ArrayType::ARRAY) {
+-            dense_values_.Set(values.data(), values.size(), NextArrayMmapFilePath());
++            dense_values_.Set(values.data(), values.size(), NextArrayMmapFilePath(), mmap_file_paths_.provider());
+             return;
+         }
+         dense_values_.Append(values.data(), values.size());
+diff --git a/include/knowhere/array_store.h b/include/knowhere/array_store.h
+index 384a0ac0..2f9e29c2 100644
+--- a/include/knowhere/array_store.h
++++ b/include/knowhere/array_store.h
+@@ -44,8 +44,8 @@ struct ArrayData {
+     ArrayData(const T* view_data, size_t size) : size(size), view_data(view_data) {
+     }
+ 
+-    ArrayData(size_t size, const std::string& filepath)
+-        : size(size), mmap_region(MmapRegion::Create(filepath, size * sizeof(T))) {
++    ArrayData(size_t size, const std::string& filepath, std::shared_ptr<MmapProvider> provider)
++        : size(size), mmap_region(MmapRegion::Create(filepath, size * sizeof(T), std::move(provider))) {
+     }
+ 
+     T*
+@@ -218,7 +218,8 @@ class ArrayStore {
+     }
+ 
+     void
+-    Set(const T* data, size_t count, const std::string& filepath = std::string{}) {
++    Set(const T* data, size_t count, const std::string& filepath = std::string{},
++        std::shared_ptr<MmapProvider> provider = nullptr) {
+         if (count != 0 && data == nullptr) {
+             throw std::runtime_error("array store data is null");
+         }
+@@ -227,7 +228,7 @@ class ArrayStore {
+         if (count == 0) {
+             return;
+         }
+-        array_ = NewArray(count, filepath);
++        array_ = NewArray(count, filepath, std::move(provider));
+         for (size_t i = 0; i < count; ++i) {
+             array_->mutable_data()[i] = data[i];
+         }
+@@ -315,11 +316,13 @@ class ArrayStore {
+     }
+ 
+     static std::shared_ptr<ArrayData<T>>
+-    NewArray(size_t capacity, const std::string& filepath) {
++    NewArray(size_t capacity, const std::string& filepath, std::shared_ptr<MmapProvider> provider) {
++        if (provider && !filepath.empty() && capacity > std::numeric_limits<size_t>::max() / sizeof(T))
++            throw std::overflow_error("ID array size overflow");
+         if (filepath.empty()) {
+             return std::make_shared<ArrayData<T>>(capacity);
+         }
+-        return std::make_shared<ArrayData<T>>(capacity, filepath);
++        return std::make_shared<ArrayData<T>>(capacity, filepath, std::move(provider));
+     }
+ 
+     size_t
+diff --git a/include/knowhere/config.h b/include/knowhere/config.h
+index 44c2661c..528e47c1 100644
+--- a/include/knowhere/config.h
++++ b/include/knowhere/config.h
+@@ -28,6 +28,7 @@
+ #include "knowhere/comp/materialized_view.h"
+ #include "knowhere/expected.h"
+ #include "knowhere/log.h"
++#include "knowhere/mmap_provider.h"
+ #include "nlohmann/json.hpp"
+ 
+ namespace knowhere {
+@@ -339,6 +340,7 @@ class EntryAccess {
+ 
+ class Config {
+  public:
++    std::shared_ptr<MmapProvider> mmap_provider;
+     static Status
+     FormatAndCheck(const Config& cfg, Json& json, std::string* const err_msg = nullptr);
+ 
+diff --git a/include/knowhere/id_map.h b/include/knowhere/id_map.h
+index a57c0ddb..f6e06747 100644
+--- a/include/knowhere/id_map.h
++++ b/include/knowhere/id_map.h
+@@ -37,6 +37,7 @@ struct IdMapMmapOptions {
+     bool enable_in_to_out_ids = false;
+     bool enable_out_to_in_ids = false;
+     std::string mmap_dir_path;
++    std::shared_ptr<MmapProvider> provider;
+ };
+ 
+ // Owns the nullable ID-domain boundary.
+@@ -133,12 +134,12 @@ class IdMap {
+ 
+         // These files are local backing allocations.
+         const auto dir = std::filesystem::path(options.mmap_dir_path);
+-        in_to_out_ids_mmap_file_paths_ =
+-            MmapFilePathGenerator(options.enable_in_to_out_ids ? (dir / "in_to_out_ids").string() : std::string{});
+-        in_to_out_ebl_ids_mmap_file_paths_ =
+-            MmapFilePathGenerator(options.enable_in_to_out_ids ? (dir / "in_to_out_ebl_ids").string() : std::string{});
+-        out_to_in_ids_.SetMmapFilePathGenerator(
+-            MmapFilePathGenerator(options.enable_out_to_in_ids ? (dir / "out_to_in_ids").string() : std::string{}));
++        in_to_out_ids_mmap_file_paths_ = MmapFilePathGenerator(
++            options.enable_in_to_out_ids ? (dir / "in_to_out_ids").string() : std::string{}, options.provider);
++        in_to_out_ebl_ids_mmap_file_paths_ = MmapFilePathGenerator(
++            options.enable_in_to_out_ids ? (dir / "in_to_out_ebl_ids").string() : std::string{}, options.provider);
++        out_to_in_ids_.SetMmapFilePathGenerator(MmapFilePathGenerator(
++            options.enable_out_to_in_ids ? (dir / "out_to_in_ids").string() : std::string{}, options.provider));
+         mmap_configured_ = true;
+     }
+ 
+@@ -188,7 +189,8 @@ class IdMap {
+                     PublishCounts(old_out_count + data.out_count, old_valid_count + ids.size());
+                 } else {
+                     valid_bitmap_.Set(bitmap.data(), data.out_count);
+-                    in_to_out_ids_.Set(ids.data(), ids.size(), in_to_out_ids_mmap_file_paths_.Next(this));
++                    in_to_out_ids_.Set(ids.data(), ids.size(), in_to_out_ids_mmap_file_paths_.Next(this),
++                                       in_to_out_ids_mmap_file_paths_.provider());
+                     PublishCounts(data.out_count, data.in_count);
+                     if (ids.empty()) {
+                         return;
+@@ -301,7 +303,8 @@ class IdMap {
+         if (type_ == Type::GROWING) {
+             in_to_out_ids_.Append(ids.data(), ids.size());
+         } else {
+-            in_to_out_ids_.Set(ids.data(), ids.size(), in_to_out_ids_mmap_file_paths_.Next(this));
++            in_to_out_ids_.Set(ids.data(), ids.size(), in_to_out_ids_mmap_file_paths_.Next(this),
++                               in_to_out_ids_mmap_file_paths_.provider());
+         }
+         out_to_in_ids_.Set(ids.data(), ids.size(), out_count);
+     }
+@@ -329,7 +332,8 @@ class IdMap {
+         if (type_ == Type::GROWING) {
+             in_to_out_ebl_ids_.Append(ids.data(), ids.size());
+         } else {
+-            in_to_out_ebl_ids_.Set(ids.data(), ids.size(), in_to_out_ebl_ids_mmap_file_paths_.Next(this));
++            in_to_out_ebl_ids_.Set(ids.data(), ids.size(), in_to_out_ebl_ids_mmap_file_paths_.Next(this),
++                                   in_to_out_ebl_ids_mmap_file_paths_.provider());
+         }
+     }
+ 
+diff --git a/include/knowhere/index/index.h b/include/knowhere/index/index.h
+index 19f94c94..46e13290 100644
+--- a/include/knowhere/index/index.h
++++ b/include/knowhere/index/index.h
+@@ -214,10 +214,12 @@ class Index {
+     Serialize(BinarySet& binset) const noexcept;
+ 
+     Status
+-    Deserialize(const BinarySet& binset, const Json& json = {}) noexcept;
++    Deserialize(const BinarySet& binset, const Json& json = {},
++                std::shared_ptr<MmapProvider> mmap_provider = nullptr) noexcept;
+ 
+     Status
+-    DeserializeFromFile(const std::string& filename, const Json& json = {}) noexcept;
++    DeserializeFromFile(const std::string& filename, const Json& json = {},
++                        std::shared_ptr<MmapProvider> mmap_provider = nullptr) noexcept;
+ 
+     int64_t
+     Dim() const noexcept;
+diff --git a/include/knowhere/mmap.h b/include/knowhere/mmap.h
+index fbd29266..85590624 100644
+--- a/include/knowhere/mmap.h
++++ b/include/knowhere/mmap.h
+@@ -27,6 +27,8 @@
+ #include <system_error>
+ #include <utility>
+ 
++#include "knowhere/mmap_provider.h"
++
+ namespace knowhere {
+ 
+ // File-backed writable memory used as transient backing storage for derived
+@@ -35,7 +37,11 @@ namespace knowhere {
+ class MmapRegion {
+  public:
+     static std::shared_ptr<MmapRegion>
+-    Create(const std::string& filepath, size_t byte_size) {
++    Create(const std::string& filepath, size_t byte_size, std::shared_ptr<MmapProvider> provider = nullptr) {
++        if (provider) {
++            auto view = provider->Allocate(byte_size);
++            return std::shared_ptr<MmapRegion>(new MmapRegion(std::move(view)));
++        }
+         if (filepath.empty()) {
+             throw std::runtime_error("mmap region filepath is empty");
+         }
+@@ -73,7 +79,7 @@ class MmapRegion {
+     }
+ 
+     ~MmapRegion() {
+-        if (data_ != nullptr) {
++        if (data_ != nullptr && !external_owner_) {
+             ::munmap(data_, byte_size_);
+         }
+         if (!filepath_.empty()) {
+@@ -88,6 +94,10 @@ class MmapRegion {
+     }
+ 
+  private:
++    explicit MmapRegion(MappedMemory view)
++        : byte_size_(view.size), data_(view.data), external_owner_(std::move(view.owner)) {
++    }
++
+     MmapRegion(std::string filepath, size_t byte_size, void* data)
+         : filepath_(std::move(filepath)), byte_size_(byte_size), data_(data) {
+     }
+@@ -95,6 +105,7 @@ class MmapRegion {
+     std::string filepath_;
+     size_t byte_size_;
+     void* data_;
++    std::shared_ptr<void> external_owner_;
+ };
+ 
+ // Generates distinct backing file names for repeated derived-array builds under
+@@ -103,7 +114,13 @@ class MmapFilePathGenerator {
+  public:
+     MmapFilePathGenerator() = default;
+ 
+-    explicit MmapFilePathGenerator(std::string prefix) : prefix_(std::move(prefix)) {
++    explicit MmapFilePathGenerator(std::string prefix, std::shared_ptr<MmapProvider> provider = nullptr)
++        : prefix_(std::move(prefix)), provider_(std::move(provider)) {
++    }
++
++    const std::shared_ptr<MmapProvider>&
++    provider() const {
++        return provider_;
+     }
+ 
+     bool
+@@ -121,6 +138,7 @@ class MmapFilePathGenerator {
+ 
+  private:
+     std::string prefix_;
++    std::shared_ptr<MmapProvider> provider_;
+     size_t generation_ = 0;
+ };
+ 
+diff --git a/src/index/faiss/faiss.cc b/src/index/faiss/faiss.cc
+index 18d8f28e..31845ad7 100644
+--- a/src/index/faiss/faiss.cc
++++ b/src/index/faiss/faiss.cc
+@@ -33,6 +33,7 @@
+ #include "knowhere/comp/task.h"
+ #include "knowhere/context.h"
+ #include "knowhere/dataset.h"
++#include "knowhere/faiss_mmap.h"
+ #include "knowhere/feature.h"
+ #include "knowhere/index/index_factory.h"
+ #include "knowhere/index/index_node.h"
+@@ -395,7 +396,7 @@ class FaissIndexNode : public IndexNode {
+         try {
+             if constexpr (std::is_same_v<DataType, fp32>) {
+                 if (use_mmap) {
+-                    auto owner = std::make_shared<faiss::MmappedFileMappingOwner>(filename.data());
++                    auto owner = MakeFaissMapping(filename, config->mmap_provider);
+                     faiss::MappedFileIOReader reader(owner);
+                     index_.reset(faiss::read_index(&reader));
+                 } else {
+@@ -404,7 +405,7 @@ class FaissIndexNode : public IndexNode {
+                 }
+             } else {
+                 if (use_mmap) {
+-                    auto owner = std::make_shared<faiss::MmappedFileMappingOwner>(filename.data());
++                    auto owner = MakeFaissMapping(filename, config->mmap_provider);
+                     faiss::MappedFileIOReader reader(owner);
+                     index_.reset(faiss::read_index_binary(&reader));
+                 } else {
+diff --git a/src/index/flat/flat.cc b/src/index/flat/flat.cc
+index 5e502ee0..ddfda595 100644
+--- a/src/index/flat/flat.cc
++++ b/src/index/flat/flat.cc
+@@ -20,6 +20,7 @@
+ #include "knowhere/bitsetview_idselector.h"
+ #include "knowhere/comp/task.h"
+ #include "knowhere/context.h"
++#include "knowhere/faiss_mmap.h"
+ #include "knowhere/feature.h"
+ #include "knowhere/index/index_factory.h"
+ #include "knowhere/index/index_node_data_mock_wrapper.h"
+@@ -379,13 +380,19 @@ class FlatIndexNode : public IndexNode {
+             io_flags |= faiss::cppcontrib::knowhere::IO_FLAG_MMAP_IFC;
+         }
+ 
++        std::unique_ptr<faiss::IOReader> source;
++        if (flat_cfg.enable_mmap.value()) {
++            source = std::make_unique<faiss::MappedFileIOReader>(MakeFaissMapping(filename, cfg->mmap_provider));
++        } else {
++            source = std::make_unique<faiss::FileIOReader>(filename.c_str());
++        }
+         if constexpr (std::is_same_v<IndexType, faiss::cppcontrib::knowhere::IndexFlat>) {
+-            faiss::Index* index = faiss::cppcontrib::knowhere::read_index(filename.data(), io_flags);
++            faiss::Index* index = faiss::cppcontrib::knowhere::read_index(source.get(), io_flags);
+             index_.reset(static_cast<IndexType*>(index));
+         }
+         if constexpr (std::is_same_v<IndexType, faiss::cppcontrib::knowhere::IndexBinaryFlat>) {
+             faiss::cppcontrib::knowhere::IndexBinary* index =
+-                faiss::cppcontrib::knowhere::read_index_binary(filename.data(), io_flags);
++                faiss::cppcontrib::knowhere::read_index_binary(source.get(), io_flags);
+             index_.reset(static_cast<IndexType*>(index));
+         }
+         return Status::success;
+diff --git a/src/index/hnsw/faiss_hnsw.cc b/src/index/hnsw/faiss_hnsw.cc
+index 57c4e183..b38c218d 100644
+--- a/src/index/hnsw/faiss_hnsw.cc
++++ b/src/index/hnsw/faiss_hnsw.cc
+@@ -60,6 +60,7 @@
+ #include "knowhere/config.h"
+ #include "knowhere/context.h"
+ #include "knowhere/expected.h"
++#include "knowhere/faiss_mmap.h"
+ #include "knowhere/index/index_factory.h"
+ #include "knowhere/index/index_node_data_mock_wrapper.h"
+ #include "knowhere/log.h"
+@@ -273,7 +274,15 @@ class BaseFaissRegularIndexNode : public BaseFaissIndexNode {
+         try {
+             // this is a hack for compatibility, faiss index has 4-byte header to indicate index category
+             // create a new one to distinguish MV faiss hnsw from faiss hnsw
+-            bool is_mv = faiss::cppcontrib::knowhere::read_is_mv(filename.data());
++            std::shared_ptr<faiss::MmappedFileMappingOwner> external;
++            bool is_mv;
++            if (cfg.enable_mmap.value() && cfg.mmap_provider) {
++                external = MakeFaissMapping(filename, cfg.mmap_provider);
++                faiss::MappedFileIOReader probe(external);
++                is_mv = faiss::cppcontrib::knowhere::read_is_mv(&probe);
++            } else {
++                is_mv = faiss::cppcontrib::knowhere::read_is_mv(filename.data());
++            }
+             if (is_mv) {
+                 auto read_index = [&](faiss::IOReader* r) {
+                     LOG_KNOWHERE_INFO_ << "start to load index by mv";
+@@ -290,7 +299,7 @@ class BaseFaissRegularIndexNode : public BaseFaissIndexNode {
+                 if ((io_flags & faiss::cppcontrib::knowhere::IO_FLAG_MMAP_IFC) ==
+                     faiss::cppcontrib::knowhere::IO_FLAG_MMAP_IFC) {
+                     // enable mmap-supporting IOReader
+-                    auto owner = std::make_shared<faiss::MmappedFileMappingOwner>(filename.data());
++                    auto owner = external ? external : MakeFaissMapping(filename, config->mmap_provider);
+                     faiss::MappedFileIOReader reader(owner);
+                     read_index(&reader);
+                 } else {
+@@ -298,9 +307,14 @@ class BaseFaissRegularIndexNode : public BaseFaissIndexNode {
+                     read_index(&reader);
+                 }
+             } else {
+-                auto read_index =
+-                    std::unique_ptr<faiss::Index>(faiss::cppcontrib::knowhere::read_index(filename.data(), io_flags));
+-                indexes[0].reset(read_index.release());
++                std::unique_ptr<faiss::IOReader> source;
++                if (cfg.enable_mmap.value()) {
++                    source = std::make_unique<faiss::MappedFileIOReader>(
++                        external ? external : MakeFaissMapping(filename, cfg.mmap_provider));
++                } else {
++                    source = std::make_unique<faiss::FileIOReader>(filename.c_str());
++                }
++                indexes[0].reset(faiss::cppcontrib::knowhere::read_index(source.get(), io_flags));
+             }
+         } catch (const std::exception& e) {
+             if (is_faiss_fourcc_error(e.what())) {
+diff --git a/src/index/hnsw/hnsw.h b/src/index/hnsw/hnsw.h
+index 690d534d..db6d3c95 100644
+--- a/src/index/hnsw/hnsw.h
++++ b/src/index/hnsw/hnsw.h
+@@ -533,13 +533,14 @@ class HnswIndexNode : public IndexNode {
+ 
+     Status
+     DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> cfg) override {
+-        if (index_) {
+-            delete index_;
+-        }
+         try {
+             hnswlib::SpaceInterface<DistType>* space = nullptr;
+-            index_ = new (std::nothrow) hnswlib::HierarchicalNSW<DataType, DistType, quant_type>(space);
+-            index_->loadIndex(filename, *cfg);
++            auto loaded = std::make_unique<hnswlib::HierarchicalNSW<DataType, DistType, quant_type>>(space);
++            loaded->loadIndex(filename, *cfg);
++            delete index_;
++            index_ = loaded.release();
++        } catch (const std::bad_alloc&) {
++            return Status::malloc_error;
+         } catch (std::exception& e) {
+             LOG_KNOWHERE_WARNING_ << "hnsw inner error: " << e.what();
+             return Status::hnsw_inner_error;
+diff --git a/src/index/index.cc b/src/index/index.cc
+index bcee8252..00a8db9b 100644
+--- a/src/index/index.cc
++++ b/src/index/index.cc
+@@ -450,7 +450,7 @@ Index<T>::Serialize(BinarySet& binset) const noexcept {
+ 
+ template <typename T>
+ inline Status
+-Index<T>::Deserialize(const BinarySet& binset, const Json& json) noexcept {
++Index<T>::Deserialize(const BinarySet& binset, const Json& json, std::shared_ptr<MmapProvider> mmap_provider) noexcept {
+     return GuardedCall([&]() -> Status {
+         Json json_(json);
+         auto cfg = this->node->CreateConfig();
+@@ -461,6 +461,7 @@ Index<T>::Deserialize(const BinarySet& binset, const Json& json) noexcept {
+                 return res;
+             }
+         }
++        cfg->mmap_provider = std::move(mmap_provider);
+         auto res = Config::Load(*cfg, json_, knowhere::DESERIALIZE);
+         if (res != Status::success) {
+             return res;
+@@ -487,7 +488,8 @@ Index<T>::Deserialize(const BinarySet& binset, const Json& json) noexcept {
+ 
+ template <typename T>
+ inline Status
+-Index<T>::DeserializeFromFile(const std::string& filename, const Json& json) noexcept {
++Index<T>::DeserializeFromFile(const std::string& filename, const Json& json,
++                              std::shared_ptr<MmapProvider> mmap_provider) noexcept {
+     return GuardedCall([&]() -> Status {
+         Json json_(json);
+         auto cfg = this->node->CreateConfig();
+@@ -498,6 +500,7 @@ Index<T>::DeserializeFromFile(const std::string& filename, const Json& json) noe
+                 return res;
+             }
+         }
++        cfg->mmap_provider = std::move(mmap_provider);
+         auto res = Config::Load(*cfg, json_, knowhere::DESERIALIZE_FROM_FILE);
+         if (res != Status::success) {
+             return res;
+diff --git a/src/index/index_node.cc b/src/index/index_node.cc
+index dbc8690a..fb9d2b3e 100644
+--- a/src/index/index_node.cc
++++ b/src/index/index_node.cc
+@@ -21,6 +21,7 @@
+ #include "faiss/cppcontrib/knowhere/index_io.h"
+ #include "io/memory_io.h"
+ #include "knowhere/context.h"
++#include "knowhere/faiss_mmap.h"
+ #include "knowhere/log.h"
+ #include "knowhere/range_util.h"
+ #include "knowhere/utils.h"
+@@ -682,7 +683,12 @@ IndexNode::DeserializeEmbListFromFile(const std::string& filename, std::shared_p
+ 
+     std::shared_ptr<uint8_t[]> file_data;
+     int64_t file_size = 0;
+-    {
++    if (cfg.mmap_provider) {
++        auto view = cfg.mmap_provider->MapFile(emb_list_meta_file_path);
++        file_size = view.size;
++        file_data = std::shared_ptr<uint8_t[]>(new uint8_t[file_size]);
++        std::memcpy(file_data.get(), view.data, file_size);
++    } else {
+         std::ifstream in(emb_list_meta_file_path, std::ios::binary | std::ios::ate);
+         if (!in) {
+             LOG_KNOWHERE_WARNING_ << "Failed to open emb_list meta file: " << emb_list_meta_file_path;
+@@ -729,7 +735,14 @@ IndexNode::DeserializeEmbListFromFile(const std::string& filename, std::shared_p
+             }
+ 
+             auto raw_index_file = cfg.emb_list_raw_index_file_path.value();
+-            auto* index = faiss::cppcontrib::knowhere::read_index(raw_index_file.data(), io_flags);
++            std::unique_ptr<faiss::IOReader> source;
++            if (cfg.enable_mmap.value()) {
++                source =
++                    std::make_unique<faiss::MappedFileIOReader>(MakeFaissMapping(raw_index_file, cfg.mmap_provider));
++            } else {
++                source = std::make_unique<faiss::FileIOReader>(raw_index_file.c_str());
++            }
++            auto* index = faiss::cppcontrib::knowhere::read_index(source.get(), io_flags);
+             auto* flat_index = dynamic_cast<::faiss::IndexFlat*>(index);
+             if (flat_index == nullptr) {
+                 delete index;
+diff --git a/src/index/ivf/ivf.cc b/src/index/ivf/ivf.cc
+index c25962b2..99f59b25 100644
+--- a/src/index/ivf/ivf.cc
++++ b/src/index/ivf/ivf.cc
+@@ -41,6 +41,7 @@
+ #include "knowhere/context.h"
+ #include "knowhere/dataset.h"
+ #include "knowhere/expected.h"
++#include "knowhere/faiss_mmap.h"
+ #include "knowhere/feature.h"
+ #include "knowhere/feder/IVFFlat.h"
+ #include "knowhere/index/index_factory.h"
+@@ -1865,12 +1866,18 @@ IvfIndexNode<DataType, IndexType>::DeserializeFromFile(const std::string& filena
+         io_flags |= faiss::cppcontrib::knowhere::IO_FLAG_MMAP;
+     }
+     try {
++        std::unique_ptr<faiss::IOReader> source;
++        if (cfg.enable_mmap.value() && cfg.mmap_provider) {
++            source = std::make_unique<faiss::MappedFileIOReader>(MakeFaissMapping(filename, cfg.mmap_provider));
++        } else {
++            source = std::make_unique<faiss::FileIOReader>(filename.c_str());
++        }
+         if constexpr (std::is_same_v<IndexType, IndexIVFRaBitQWrapper>) {
+             // a special case for IVFRaBitQ, bcz a wrapper is involved.
+ 
+             // deserialize into a wrapper
+             auto index_raw =
+-                std::unique_ptr<faiss::Index>(faiss::cppcontrib::knowhere::read_index(filename.data(), io_flags));
++                std::unique_ptr<faiss::Index>(faiss::cppcontrib::knowhere::read_index(source.get(), io_flags));
+             auto index_wr = IndexIVFRaBitQWrapper::from_deserialized(std::move(index_raw));
+             if (index_wr == nullptr) {
+                 LOG_KNOWHERE_ERROR_ << "The deserialized index does not look like an IVFRaBitQ";
+@@ -1882,7 +1889,7 @@ IvfIndexNode<DataType, IndexType>::DeserializeFromFile(const std::string& filena
+         } else if constexpr (std::is_same_v<IndexType, IndexIVFRaBitQFastScanWrapper>) {
+             // File deserialization mirrors the in-memory BinarySet path above:
+             // use core Faiss IO and then validate the wrapper shape.
+-            auto index_raw = std::unique_ptr<faiss::Index>(faiss::read_index(filename.data(), io_flags));
++            auto index_raw = std::unique_ptr<faiss::Index>(faiss::read_index(source.get(), io_flags));
+             auto index_wr = IndexIVFRaBitQFastScanWrapper::from_deserialized(std::move(index_raw));
+             if (index_wr == nullptr) {
+                 LOG_KNOWHERE_ERROR_ << "The deserialized index does not look like an IVF_RABITQ_FASTSCAN";
+@@ -1892,7 +1899,7 @@ IvfIndexNode<DataType, IndexType>::DeserializeFromFile(const std::string& filena
+         } else if constexpr (std::is_same_v<IndexType, IndexIVFPQWrapper>) {
+             // deserialize into a wrapper
+             auto index_raw =
+-                std::unique_ptr<faiss::Index>(faiss::cppcontrib::knowhere::read_index(filename.data(), io_flags));
++                std::unique_ptr<faiss::Index>(faiss::cppcontrib::knowhere::read_index(source.get(), io_flags));
+             auto index_wr = IndexIVFPQWrapper::from_deserialized(std::move(index_raw));
+             if (index_wr == nullptr) {
+                 LOG_KNOWHERE_ERROR_ << "The deserialized index does not look like an IVFPQ";
+@@ -1904,7 +1911,7 @@ IvfIndexNode<DataType, IndexType>::DeserializeFromFile(const std::string& filena
+         } else if constexpr (std::is_same_v<IndexType, IndexIVFSQWrapper>) {
+             // deserialize into a wrapper
+             auto index_raw =
+-                std::unique_ptr<faiss::Index>(faiss::cppcontrib::knowhere::read_index(filename.data(), io_flags));
++                std::unique_ptr<faiss::Index>(faiss::cppcontrib::knowhere::read_index(source.get(), io_flags));
+             auto index_wr = IndexIVFSQWrapper::from_deserialized(std::move(index_raw));
+             if (index_wr == nullptr) {
+                 LOG_KNOWHERE_ERROR_ << "The deserialized index does not look like an IVFScalarQuantizer";
+@@ -1917,10 +1924,9 @@ IvfIndexNode<DataType, IndexType>::DeserializeFromFile(const std::string& filena
+             // the default case for a regular index
+             if constexpr (std::is_same_v<IndexType, faiss::cppcontrib::knowhere::IndexBinaryIVF>) {
+                 index_.reset(
+-                    static_cast<IndexType*>(faiss::cppcontrib::knowhere::read_index_binary(filename.data(), io_flags)));
++                    static_cast<IndexType*>(faiss::cppcontrib::knowhere::read_index_binary(source.get(), io_flags)));
+             } else {
+-                index_.reset(
+-                    static_cast<IndexType*>(faiss::cppcontrib::knowhere::read_index(filename.data(), io_flags)));
++                index_.reset(static_cast<IndexType*>(faiss::cppcontrib::knowhere::read_index(source.get(), io_flags)));
+             }
+ 
+             if constexpr (ShouldMakeDirectMapAfterDeserialize()) {
+diff --git a/src/index/minhash/minhash_index_node.cc b/src/index/minhash/minhash_index_node.cc
+index 76b70146..212b1697 100644
+--- a/src/index/minhash/minhash_index_node.cc
++++ b/src/index/minhash/minhash_index_node.cc
+@@ -259,6 +259,7 @@ Status
+ MinHashLSHNode<DataType>::Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg) {
+     auto load_conf = static_cast<const MinHashLSHConfig&>(*cfg);
+     auto index_params_ptr = std::make_unique<minhash::MinHashLSHLoadParams>();
++    index_params_ptr->mmap_provider = cfg->mmap_provider;
+     index_params_ptr->index_file_path = load_conf.index_prefix.value() + fname_;
+     index_params_ptr->hash_code_in_memory = load_conf.mh_lsh_code_in_mem.value();
+     index_params_ptr->global_bloom_filter = load_conf.mh_lsh_shared_bloom_filter.value();
+diff --git a/src/index/minhash/minhash_lsh.h b/src/index/minhash/minhash_lsh.h
+index f079e2c9..86e3d350 100644
+--- a/src/index/minhash/minhash_lsh.h
++++ b/src/index/minhash/minhash_lsh.h
+@@ -23,6 +23,7 @@
+ #include "knowhere/comp/task.h"
+ #include "knowhere/expected.h"
+ #include "knowhere/log.h"
++#include "knowhere/mmap_provider.h"
+ #include "knowhere/utils.h"
+ #include "simd/hook.h"
+ #include "sys/stat.h"
+@@ -39,6 +40,7 @@ struct MinHashLSHBuildParams {
+ };
+ 
+ struct MinHashLSHLoadParams {
++    std::shared_ptr<MmapProvider> mmap_provider;
+     std::string index_file_path;
+     bool hash_code_in_memory = false;
+     bool global_bloom_filter = false;
+@@ -131,12 +133,13 @@ class MinHashLSH {
+     }
+ 
+     ~MinHashLSH() {
+-        if (mmap_data_) {
++        if (mmap_data_ && !external_mapping_.owner) {
+             munmap(mmap_data_, file_size_);
+         }
+     }
+ 
+  private:
++    MappedMemory external_mapping_;
+     std::unique_ptr<MinHashBandIndex[]> band_index_;
+     bool is_loaded_ = false;
+     size_t block_size_ = 0;
+@@ -338,7 +341,7 @@ MinHashLSH::Load(MinHashLSHLoadParams* params) {
+         LOG_KNOWHERE_ERROR_ << "load parameters is null.";
+         return Status::invalid_args;
+     }
+-    auto reader = FileReader(params->index_file_path);
++    auto reader = FileReader(params->index_file_path, false, params->mmap_provider);
+     readBinaryPOD(reader, this->ntotal_);
+     readBinaryPOD(reader, this->mh_vec_length_);
+     readBinaryPOD(reader, this->mh_vec_elememt_size_);
+@@ -360,23 +363,14 @@ MinHashLSH::Load(MinHashLSHLoadParams* params) {
+     this->band_ = b;
+     this->r_ = r;
+     if (!params->hash_code_in_memory || this->with_raw_data_) {
+-        auto f = std::unique_ptr<FILE, decltype(&fclose)>(fopen(params->index_file_path.c_str(), "r"), &fclose);
+-        if (!f) {
+-            LOG_KNOWHERE_ERROR_ << "Failed to open file: " << params->index_file_path << " Error: " << strerror(errno);
+-            return Status::disk_file_error;
+-        }
+-        struct stat s;
+-        if (fstat(fileno(f.get()), &s) != 0) {
+-            LOG_KNOWHERE_ERROR_ << "Failed to stat file: " << strerror(errno);
+-            return Status::disk_file_error;
+-        }
+-
+-        this->file_size_ = s.st_size;
+-        if (this->file_size_ == 0) {
+-            LOG_KNOWHERE_ERROR_ << "empty index file";
+-            return Status::disk_file_error;
++        file_size_ = reader.size();
++        if (file_size_ == 0) return Status::disk_file_error;
++        if (params->mmap_provider) {
++            external_mapping_ = reader.mapping();
++            mmap_data_ = static_cast<char*>(external_mapping_.data);
++        } else {
++            mmap_data_ = static_cast<char*>(mmap(NULL, file_size_, PROT_READ, MAP_SHARED, reader.descriptor(), 0));
+         }
+-        this->mmap_data_ = static_cast<char*>(mmap(NULL, file_size_, PROT_READ, MAP_SHARED, fileno(f.get()), 0));
+         if (mmap_data_ == MAP_FAILED) {
+             mmap_data_ = nullptr;
+             LOG_KNOWHERE_ERROR_ << "fail to mmap data ." << errno << " " << strerror(errno);
+diff --git a/src/index/sparse/block_inverted_index.h b/src/index/sparse/block_inverted_index.h
+index 3fcd87dd..6a5065bf 100644
+--- a/src/index/sparse/block_inverted_index.h
++++ b/src/index/sparse/block_inverted_index.h
+@@ -639,7 +639,8 @@ BlockInvertedIndex<DType, QType, MetricType>::build_raw_index(MemoryIOReader& re
+     auto raw_index_byte_sz = raw_index_ids_byte_sz + raw_index_vals_byte_sz + raw_index_offsets_byte_sz;
+ 
+     if (enable_mmap) {
+-        raw_index_container = std::make_unique<FileBinaryContainer>(backed_filename + ".raw_index");
++        raw_index_container =
++            std::make_unique<FileBinaryContainer>(backed_filename + ".raw_index", this->mmap_provider_);
+     } else {
+         raw_index_container = std::make_unique<MemBinaryContainer>();
+     }
+@@ -700,7 +701,7 @@ BlockInvertedIndex<DType, QType, MetricType>::build_block_max_data(std::span<uin
+                                                                    const std::string& backed_filename) {
+     if (enable_mmap) {
+         this->meta_data_.block_max_data_.container_ =
+-            std::make_unique<FileBinaryContainer>(backed_filename + ".block_max_data");
++            std::make_unique<FileBinaryContainer>(backed_filename + ".block_max_data", this->mmap_provider_);
+     } else {
+         this->meta_data_.block_max_data_.container_ = std::make_unique<MemBinaryContainer>();
+     }
+@@ -858,7 +859,8 @@ BlockInvertedIndex<DType, QType, MetricType>::build_block_index(std::span<uint32
+                                                                 const std::string& backed_filename) {
+     // fill the postings container
+     if (enable_mmap) {
+-        index_container_ = std::make_unique<FileBinaryContainer>(backed_filename + ".block_index");
++        index_container_ =
++            std::make_unique<FileBinaryContainer>(backed_filename + ".block_index", this->mmap_provider_);
+     } else {
+         index_container_ = std::make_unique<MemBinaryContainer>();
+     }
+diff --git a/src/index/sparse/block_max_data.h b/src/index/sparse/block_max_data.h
+index ad88e968..b2df074c 100644
+--- a/src/index/sparse/block_max_data.h
++++ b/src/index/sparse/block_max_data.h
+@@ -1,3 +1,4 @@
++#include "knowhere/mmap_provider.h"
+ #pragma once
+ 
+ #include <fcntl.h>
+@@ -8,7 +9,6 @@
+ #include <filesystem>
+ #include <fstream>
+ #include <memory>
+-#include <new>
+ #include <span>
+ #include <vector>
+
+@@ -35,7 +35,10 @@ class BinaryContainer {
+ 
+ class FileBinaryContainer : public BinaryContainer {
+  public:
+-    explicit FileBinaryContainer(const std::filesystem::path& filepath) : filepath_(filepath) {
++    explicit FileBinaryContainer(const std::filesystem::path& filepath,
++                                 std::shared_ptr<MmapProvider> provider = nullptr)
++        : filepath_(filepath), provider_(std::move(provider)) {
++        if (provider_) return;
+         std::filesystem::create_directories(filepath.parent_path());
+         file_.open(filepath, std::ios::binary | std::ios::in | std::ios::out);
+         if (!file_) {
+@@ -62,6 +65,9 @@ class FileBinaryContainer : public BinaryContainer {
+         if (count == 0) {
+             return;
+         }
++        if (provider_) {
++            throw std::logic_error("DAX sparse buffers use resize/seal/data");
++        }
+         file_.seekp(size_);
+         file_.write(reinterpret_cast<const char*>(values), count);
+         size_ += count;
+@@ -72,6 +78,9 @@ class FileBinaryContainer : public BinaryContainer {
+         if (count == 0) {
+             return;
+         }
++        if (provider_) {
++            throw std::logic_error("DAX sparse buffers use resize/seal/data");
++        }
+         if (position + count > size_) {
+             throw std::out_of_range("write_at out of range");
+         }
+@@ -84,6 +93,10 @@ class FileBinaryContainer : public BinaryContainer {
+         if (sealed_) {
+             throw std::runtime_error("FileBinaryContainer is sealed");
+         }
++        if (provider_) {
++            size_ = new_size;
++            return;
++        }
+         file_.close();
+         std::filesystem::resize_file(filepath_, new_size);
+         file_.open(filepath_, std::ios::binary | std::ios::in | std::ios::out);
+@@ -92,6 +105,14 @@ class FileBinaryContainer : public BinaryContainer {
+ 
+     void
+     seal() override {
++        if (!sealed_ && provider_) {
++            if (size_) {
++                external_mapping_ = provider_->Allocate(size_);
++                data_ = external_mapping_.data;
++            }
++            sealed_ = true;
++            return;
++        }
+         if (!sealed_) {
+             file_.flush();
+             file_.close();
+@@ -112,6 +133,7 @@ class FileBinaryContainer : public BinaryContainer {
+         if (data_ != nullptr) {
+             return static_cast<uint8_t*>(data_);
+         }
++        if (provider_) return static_cast<uint8_t*>(data_);
+         fd_ = ::open(filepath_.c_str(), O_RDWR);
+         if (fd_ == -1) {
+             throw std::runtime_error("Failed to open file: " + filepath_.string());
+@@ -124,6 +146,7 @@ class FileBinaryContainer : public BinaryContainer {
+     }
+ 
+     ~FileBinaryContainer() override {
++        if (provider_) return;
+         if (!sealed_) {
+             if (file_.is_open()) {
+                 file_.close();
+@@ -140,6 +163,8 @@ class FileBinaryContainer : public BinaryContainer {
+ 
+  private:
+     std::filesystem::path filepath_;
++    std::shared_ptr<MmapProvider> provider_;
++    MappedMemory external_mapping_;
+     std::fstream file_;
+     bool sealed_{false};
+     int fd_{-1};
+diff --git a/src/index/sparse/flatten_inverted_index.h b/src/index/sparse/flatten_inverted_index.h
+index 441b4ac9..04b3033c 100644
+--- a/src/index/sparse/flatten_inverted_index.h
++++ b/src/index/sparse/flatten_inverted_index.h
+@@ -293,7 +293,7 @@ FlattenInvertedIndex<DType, QType>::build_raw_index(MemoryIOReader& reader, bool
+     auto container_byte_sz = raw_index_ids_byte_sz + raw_index_vals_byte_sz + raw_index_offsets_byte_sz;
+ 
+     if (enable_mmap) {
+-        index_container_ = std::make_unique<FileBinaryContainer>(backed_filename + ".raw_index");
++        index_container_ = std::make_unique<FileBinaryContainer>(backed_filename + ".raw_index", this->mmap_provider_);
+     } else {
+         index_container_ = std::make_unique<MemBinaryContainer>();
+     }
+@@ -357,7 +357,7 @@ void
+ FlattenInvertedIndex<DType, QType>::build_block_max_data(bool enable_mmap, const std::string& backed_filename) {
+     if (enable_mmap) {
+         this->meta_data_.block_max_data_.container_ =
+-            std::make_unique<FileBinaryContainer>(backed_filename + ".block_max_data");
++            std::make_unique<FileBinaryContainer>(backed_filename + ".block_max_data", this->mmap_provider_);
+     } else {
+         this->meta_data_.block_max_data_.container_ = std::make_unique<MemBinaryContainer>();
+     }
+diff --git a/src/index/sparse/inverted_index.h b/src/index/sparse/inverted_index.h
+index fee72ba2..fd44fc5e 100644
+--- a/src/index/sparse/inverted_index.h
++++ b/src/index/sparse/inverted_index.h
+@@ -1,3 +1,4 @@
++#include "knowhere/mmap_provider.h"
+ #pragma once
+ 
+ #include <fcntl.h>
+@@ -199,7 +200,15 @@ class InvertedIndex {
+     operator=(InvertedIndex&&) noexcept = default;
+ 
+     virtual ~InvertedIndex() = default;
++    void
++    set_mmap_provider(std::shared_ptr<MmapProvider> provider) {
++        mmap_provider_ = std::move(provider);
++    }
+ 
++ protected:
++    std::shared_ptr<MmapProvider> mmap_provider_;
++
++ public:
+     /**
+      * @brief Get total size of the index in bytes
+      */
+diff --git a/src/index/sparse/sparse_index_node.cc b/src/index/sparse/sparse_index_node.cc
+index 904c38a0..ac5e515d 100644
+--- a/src/index/sparse/sparse_index_node.cc
++++ b/src/index/sparse/sparse_index_node.cc
+@@ -469,7 +469,7 @@ class SparseInvertedIndexNode : public IndexNode {
+         auto cfg = static_cast<const SparseInvertedIndexConfig&>(*config);
+ 
+         // mmap the file first so we can peek encoding before creating index
+-        auto file_reader = knowhere::FileReader(filename);
++        auto file_reader = knowhere::FileReader(filename, false, cfg.mmap_provider);
+         size_t map_size = file_reader.size();
+         int map_flags = MAP_SHARED;
+ #ifdef MAP_POPULATE
+@@ -477,12 +477,20 @@ class SparseInvertedIndexNode : public IndexNode {
+             map_flags |= MAP_POPULATE;
+         }
+ #endif
+-        void* mapped_memory = mmap(nullptr, map_size, PROT_READ, map_flags, file_reader.descriptor(), 0);
++        MappedMemory external_mapping;
++        if (cfg.mmap_provider)
++            external_mapping = file_reader.mapping();
++        if (external_mapping.owner && external_mapping.size != map_size)
++            throw std::runtime_error("sparse file size changed during load");
++        void* mapped_memory = external_mapping.owner
++                                  ? external_mapping.data
++                                  : mmap(nullptr, map_size, PROT_READ, map_flags, file_reader.descriptor(), 0);
+         if (mapped_memory == MAP_FAILED) {
+             LOG_KNOWHERE_ERROR_ << "Failed to mmap file " << filename << ": " << strerror(errno);
+             return Status::disk_file_error;
+         }
+-        auto mmap_guard = std::make_unique<MmapGuard>(map_size, filename, mapped_memory);
++        auto mmap_guard =
++            std::make_unique<MmapGuard>(map_size, filename, mapped_memory, std::move(external_mapping.owner));
+ 
+         // Detect encoding_type from the mapped data (only for non-raw-data versions)
+         std::optional<sparse::inverted::InvertedIndexEncoding> encoding = std::nullopt;
+@@ -507,6 +515,8 @@ class SparseInvertedIndexNode : public IndexNode {
+         }
+         index_ = std::move(index_or.value());
+ 
++        index_->set_mmap_provider(cfg.mmap_provider);
++
+         // deserialize index from mapped memory
+         MemoryIOReader map_reader(reinterpret_cast<uint8_t*>(mapped_memory), map_size);
+ 
+@@ -978,11 +988,13 @@ class SparseInvertedIndexNode : public IndexNode {
+         std::string filename;
+         void* map_addr;
+ 
+-        MmapGuard(size_t size, const std::string& fname, void* addr) : map_size(size), filename(fname), map_addr(addr) {
++        std::shared_ptr<void> owner;
++        MmapGuard(size_t size, const std::string& fname, void* addr, std::shared_ptr<void> owner)
++            : map_size(size), filename(fname), map_addr(addr), owner(std::move(owner)) {
+         }
+ 
+         ~MmapGuard() {
+-            if (munmap(map_addr, map_size) != 0) {
++            if (!owner && munmap(map_addr, map_size) != 0) {
+                 LOG_KNOWHERE_ERROR_ << "Failed to munmap file " << filename << ": " << strerror(errno);
+             }
+         }
+diff --git a/src/io/file_io.h b/src/io/file_io.h
+index ea797b80..9a99aa2c 100644
+--- a/src/io/file_io.h
++++ b/src/io/file_io.h
+@@ -14,11 +14,24 @@
+ #include <unistd.h>
+ 
+ #include <stdexcept>
++#include <algorithm>
++#include <cstring>
++#include <limits>
++#include "knowhere/mmap_provider.h"
+ #include <string>
+ 
+ namespace knowhere {
+ struct FileReader {
+-    FileReader(const std::string& filename, bool auto_remove = false) {
++    FileReader(const std::string& filename, bool auto_remove = false,
++               std::shared_ptr<MmapProvider> provider = nullptr) {
++        if (provider) {
++            mapping_ = provider->MapFile(filename);
++            if (!mapping_.owner || (!mapping_.data && mapping_.size) ||
++                mapping_.size > static_cast<size_t>(std::numeric_limits<off_t>::max()))
++                throw std::runtime_error("invalid external reader mapping");
++            size_ = mapping_.size;
++            return;
++        }
+         fd_ = open(filename.c_str(), O_RDONLY);
+         if (fd_ < 0) {
+             throw std::runtime_error("Cannot open file");
+@@ -51,25 +64,48 @@ struct FileReader {
+ 
+     ssize_t
+     read(char* dst, size_t n) {
++        if (mapping_.owner) {
++            n = std::min(n, size_ - cursor_);
++            if (n) std::memcpy(dst, static_cast<const char*>(mapping_.data) + cursor_, n);
++            cursor_ += n;
++            return n;
++        }
+         return ::read(fd_, dst, n);
+     }
+ 
+     off_t
+     seek(off_t offset) {
++        if (mapping_.owner) {
++            if (offset < 0 || static_cast<size_t>(offset) > size_)
++                throw std::out_of_range("external reader seek");
++            cursor_ = offset;
++            return offset;
++        }
+         return lseek(fd_, offset, SEEK_SET);
+     }
+ 
+     off_t
+     advance(off_t offset) {
++        if (mapping_.owner) {
++            // Check before adding to avoid off_t overflow.
++            if ((offset >= 0 && static_cast<size_t>(offset) > size_ - cursor_) ||
++                (offset < 0 && offset < -static_cast<off_t>(cursor_)))
++                throw std::out_of_range("external reader advance");
++            return seek(static_cast<off_t>(cursor_) + offset);
++        }
+         return lseek(fd_, offset, SEEK_CUR);
+     }
+ 
+     off_t
+     offset() {
++        if (mapping_.owner) return cursor_;
+         return lseek(fd_, 0, SEEK_CUR);
+     }
+ 
++    const MappedMemory& mapping() const { return mapping_; }
+  private:
++    MappedMemory mapping_;
++    size_t cursor_{0};
+     int fd_ = -1;
+     size_t size_;
+ };
+diff --git a/thirdparty/faiss/faiss/cppcontrib/knowhere/impl/index_read.cpp b/thirdparty/faiss/faiss/cppcontrib/knowhere/impl/index_read.cpp
+index f820b738..8609a58f 100644
+--- a/thirdparty/faiss/faiss/cppcontrib/knowhere/impl/index_read.cpp
++++ b/thirdparty/faiss/faiss/cppcontrib/knowhere/impl/index_read.cpp
+@@ -413,7 +413,7 @@ static void read_ArrayInvertedLists_sizes(
+         }
+         return lca;
+     } else if (h == fourcc("ilar") && !(io_flags & IO_FLAG_SKIP_IVF_DATA)) {
+-        auto ails = new ArrayInvertedLists(0, 0);
++        auto ails = std::make_unique<ArrayInvertedLists>(0, 0);
+         READ1(ails->nlist);
+         READ1(ails->code_size);
+         ails->with_norm = io_flags & IO_FLAG_WITH_NORM;
+@@ -442,7 +442,7 @@ static void read_ArrayInvertedLists_sizes(
+                 }
+             }
+         }
+-        return ails;
++        return ails.release();
+     } else if (h == fourcc("ilar") && (io_flags & IO_FLAG_SKIP_IVF_DATA)) {
+         // code is always ilxx where xx is specific to the type of invlists we
+         // want so we get the 16 high bits from the io_flag and the 16 low bits
+@@ -461,7 +461,7 @@ static void read_ArrayInvertedLists_sizes(
+ }
+ 
+ static void read_InvertedLists(IndexIVF* ivf, IOReader* f, int io_flags) {
+-    ::faiss::InvertedLists* ils = read_InvertedLists(f, io_flags);
++    std::unique_ptr<::faiss::InvertedLists> ils(read_InvertedLists(f, io_flags));
+     if (ils) {
+         FAISS_THROW_IF_NOT(ils->nlist == ivf->nlist);
+         FAISS_THROW_IF_NOT(
+@@ -471,7 +471,7 @@ static void read_InvertedLists(IndexIVF* ivf, IOReader* f, int io_flags) {
+     // Route through replace_invlists so both the fork-typed shadow and
+     // baseline's inherited `invlists` + `own_invlists` fields land in
+     // sync (Path-D step 8b).
+-    ivf->replace_invlists(ils, /*own=*/true);
++    ivf->replace_invlists(ils.release(), /*own=*/true);
+ }
+ 
+ static void read_ProductQuantizer(ProductQuantizer* pq, IOReader* f) {
+@@ -777,7 +777,8 @@ static ArrayInvertedLists* set_array_invlist(
+ static IndexIVFPQ* read_ivfpq(IOReader* f, uint32_t h, int io_flags) {
+     bool legacy = h == fourcc("IvQR") || h == fourcc("IvPQ");
+ 
+-    IndexIVFPQ* ivpq = new IndexIVFPQ();
++    auto owner = std::make_unique<IndexIVFPQ>();
++    auto* ivpq = owner.get();
+ 
+     std::vector<std::vector<idx_t>> ids;
+     read_ivf_header(ivpq, f, legacy ? &ids : nullptr);
+@@ -803,20 +804,25 @@ static IndexIVFPQ* read_ivfpq(IOReader* f, uint32_t h, int io_flags) {
+             }
+         }
+     }
+-    return ivpq;
++    return owner.release();
+ }
+ 
+ int read_old_fmt_hack = 0;
+ 
+ Index* read_index(IOReader* f, int io_flags) {
+     Index* idx = nullptr;
++    std::unique_ptr<Index> read_owner;
++    auto own = [&read_owner](auto* value) {
++        read_owner.reset(value);
++        return value;
++    };
+     uint32_t h;
+     READ1(h);
+     if (h == fourcc("null")) {
+         // denotes a missing index, useful for some cases
+         return nullptr;
+     } else if (h == fourcc("IxF9")) {
+-        IndexFlatCosine* idxf = new IndexFlatCosine();
++        IndexFlatCosine* idxf = own(new IndexFlatCosine());
+         read_index_header(idxf, f);
+         idxf->code_size = idxf->d * sizeof(float);
+         // READXBVECTOR(idxf->codes);
+@@ -838,11 +844,11 @@ Index* read_index(IOReader* f, int io_flags) {
+         // so it is deserialized as the knowhere IndexFlat subclass.
+         ::faiss::IndexFlat* idxf;
+         if (h == fourcc("IxFI")) {
+-            idxf = new ::faiss::IndexFlatIP();
++            idxf = own(new ::faiss::IndexFlatIP());
+         } else if (h == fourcc("IxF2")) {
+-            idxf = new ::faiss::IndexFlatL2();
++            idxf = own(new ::faiss::IndexFlatL2());
+         } else {
+-            idxf = new IndexFlat();
++            idxf = own(new IndexFlat());
+         }
+         bool flat_is_cosine = false;
+         read_index_header(idxf, f, &flat_is_cosine);
+@@ -852,7 +858,8 @@ Index* read_index(IOReader* f, int io_flags) {
+             std::vector<float> wire_code_norms;
+             READVECTOR(wire_code_norms);
+             // Factory: promote to IndexFlatCosine
+-            IndexFlatCosine* idxfc = new IndexFlatCosine();
++            auto idxfc_owner = std::make_unique<IndexFlatCosine>();
++            auto* idxfc = idxfc_owner.get();
+             // transfer base state
+             idxfc->d = idxf->d;
+             idxfc->ntotal = idxf->ntotal;
+@@ -863,7 +870,7 @@ Index* read_index(IOReader* f, int io_flags) {
+             idxfc->codes = std::move(idxf->codes);
+             // reconstruct inverse norms from wire L2 norms
+             idxfc->inverse_norms_storage = L2NormsStorage::from_l2_norms(wire_code_norms);
+-            delete idxf;
++            read_owner.reset(idxfc_owner.release());
+             idxf = idxfc;
+         }
+         FAISS_THROW_IF_NOT(
+@@ -871,7 +878,7 @@ Index* read_index(IOReader* f, int io_flags) {
+         // leak!
+         idx = idxf;
+     } else if (h == fourcc("IxP7")) {
+-        IndexPQCosine* idxp = new IndexPQCosine();
++        IndexPQCosine* idxp = own(new IndexPQCosine());
+         read_index_header(idxp, f);
+         read_ProductQuantizer(&idxp->pq, f);
+         idxp->code_size = idxp->pq.code_size;
+@@ -890,7 +897,7 @@ Index* read_index(IOReader* f, int io_flags) {
+     } else if (
+             h == fourcc("IxPQ") || h == fourcc("IxPo") || h == fourcc("IxPq")) {
+         // IxPQ and IxPo were merged into the same IndexPQ object
+-        IndexPQ* idxp = new IndexPQ();
++        IndexPQ* idxp = own(new IndexPQ());
+         read_index_header(idxp, f);
+         read_ProductQuantizer(&idxp->pq, f);
+         idxp->code_size = idxp->pq.code_size;
+@@ -932,7 +939,7 @@ Index* read_index(IOReader* f, int io_flags) {
+         read_vector(idxr->codes, f);
+         idx = idxr;
+     } else if (h == fourcc("IxP5")) {
+-        auto idxpr = new IndexProductResidualQuantizerCosine();
++        auto idxpr = own(new IndexProductResidualQuantizerCosine());
+         read_index_header(idxpr, f);
+         read_ProductResidualQuantizer(&idxpr->prq, f, io_flags);
+         READ1(idxpr->code_size);
+@@ -942,7 +949,7 @@ Index* read_index(IOReader* f, int io_flags) {
+ 
+         idx = idxpr;
+     } else if (h == fourcc("IxPR")) {
+-        auto idxpr = new IndexProductResidualQuantizer();
++        auto idxpr = own(new IndexProductResidualQuantizer());
+         read_index_header(idxpr, f);
+         read_ProductResidualQuantizer(&idxpr->prq, f, io_flags);
+         READ1(idxpr->code_size);
+@@ -968,7 +975,7 @@ Index* read_index(IOReader* f, int io_flags) {
+         idxr->set_beam_factor(idxr->beam_factor);
+         idx = idxr;
+     } else if (h == fourcc("IvFl") || h == fourcc("IvFL")) { // legacy
+-        IndexIVFFlat* ivfl = new IndexIVFFlat();
++        IndexIVFFlat* ivfl = own(new IndexIVFFlat());
+         std::vector<std::vector<idx_t>> ids;
+         read_ivf_header(ivfl, f, &ids);
+         ivfl->code_size = ivfl->d * sizeof(float);
+@@ -1035,7 +1042,7 @@ Index* read_index(IOReader* f, int io_flags) {
+         tmp_fl->code_size = tmp_fl->d * sizeof(float);
+         if (fl_is_cosine) {
+             // Factory: promote to IndexIVFFlatCosine
+-            auto cosine_fl = new IndexIVFFlatCosine();
++            auto cosine_fl = own(new IndexIVFFlatCosine());
+             // Transfer IVF header state
+             cosine_fl->d = tmp_fl->d;
+             cosine_fl->ntotal = tmp_fl->ntotal;
+@@ -1053,12 +1060,12 @@ Index* read_index(IOReader* f, int io_flags) {
+             io_flags |= IO_FLAG_WITH_NORM;
+             ivfl = cosine_fl;
+         } else {
+-            ivfl = tmp_fl.release();
++            ivfl = own(tmp_fl.release());
+         }
+         read_InvertedLists(ivfl, f, io_flags);
+         idx = ivfl;
+     } else if (h == fourcc("IxS8")) {
+-        IndexScalarQuantizerCosine* idxs = new IndexScalarQuantizerCosine();
++        IndexScalarQuantizerCosine* idxs = own(new IndexScalarQuantizerCosine());
+         read_index_header(idxs, f);
+         read_ScalarQuantizer(&idxs->sq, f);
+         // READVECTOR(idxs->codes);
+@@ -1072,7 +1079,7 @@ Index* read_index(IOReader* f, int io_flags) {
+     } else if (h == fourcc("IxSI")) {
+         // IndexScalarQuantizer4bitUniformIP: SQ4Uniform + IP
+         IndexScalarQuantizer4bitUniformIP* idxs =
+-                new IndexScalarQuantizer4bitUniformIP();
++                own(new IndexScalarQuantizer4bitUniformIP());
+         read_index_header(idxs, f);
+         read_ScalarQuantizer(&idxs->sq, f);
+         read_vector(idxs->codes, f);
+@@ -1083,7 +1090,7 @@ Index* read_index(IOReader* f, int io_flags) {
+     } else if (h == fourcc("IxS4")) {
+         // IndexScalarQuantizer4bitUniformCosine: SQ4Uniform + COSINE
+         IndexScalarQuantizer4bitUniformCosine* idxs =
+-                new IndexScalarQuantizer4bitUniformCosine();
++                own(new IndexScalarQuantizer4bitUniformCosine());
+         read_index_header(idxs, f);
+         read_ScalarQuantizer(&idxs->sq, f);
+         read_vector(idxs->codes, f);
+@@ -1093,7 +1100,7 @@ Index* read_index(IOReader* f, int io_flags) {
+         idx = idxs;
+     } else if (h == fourcc("IxSQ")) {
+         ::faiss::IndexScalarQuantizer* idxs =
+-                new ::faiss::IndexScalarQuantizer();
++                own(new ::faiss::IndexScalarQuantizer());
+         read_index_header(idxs, f);
+         read_ScalarQuantizer(&idxs->sq, f);
+         read_vector(idxs->codes, f);
+@@ -1106,12 +1113,13 @@ Index* read_index(IOReader* f, int io_flags) {
+         const int legacy_qt_1bit_direct_marker = 9;
+         if (static_cast<int>(idxs->sq.qtype) ==
+                     legacy_qt_1bit_direct_marker) {
+-            IndexBinaryScalarQuantizer* bsq = new IndexBinaryScalarQuantizer(
++            auto bsq_owner = std::make_unique<IndexBinaryScalarQuantizer>(
+                     static_cast<int>(idxs->d), idxs->metric_type);
++            auto* bsq = bsq_owner.get();
+             bsq->ntotal = idxs->ntotal;
+             bsq->is_trained = idxs->is_trained;
+             bsq->codes = std::move(idxs->codes);
+-            delete idxs;
++            read_owner.reset(bsq_owner.release());
+             idx = bsq;
+         } else {
+             idx = idxs;
+@@ -1128,7 +1136,7 @@ Index* read_index(IOReader* f, int io_flags) {
+         finalize_and_validate_RaBitQ_index(idxq.get());
+         idx = idxq.release();
+     } else if (h == fourcc("IvSQ")) { // legacy
+-        IndexIVFScalarQuantizer* ivsc = new IndexIVFScalarQuantizer();
++        IndexIVFScalarQuantizer* ivsc = own(new IndexIVFScalarQuantizer());
+         std::vector<std::vector<idx_t>> ids;
+         read_ivf_header(ivsc, f, &ids);
+         read_ScalarQuantizer(&ivsc->sq, f);
+@@ -1138,7 +1146,7 @@ Index* read_index(IOReader* f, int io_flags) {
+             READVECTOR(ail->codes[i]);
+         idx = ivsc;
+     } else if (h == fourcc("IwSQ") || h == fourcc("IwSq")) {
+-        IndexIVFScalarQuantizer* ivsc = new IndexIVFScalarQuantizer();
++        IndexIVFScalarQuantizer* ivsc = own(new IndexIVFScalarQuantizer());
+         read_ivf_header(ivsc, f);
+         read_ScalarQuantizer(&ivsc->sq, f);
+         READ1(ivsc->code_size);
+@@ -1191,7 +1199,9 @@ Index* read_index(IOReader* f, int io_flags) {
+         read_ProductQuantizer(&imiq->pq, f);
+         idx = imiq;
+     } else if (h == fourcc("IxSC")) {
+-        IndexScaNN* idxscann = new IndexScaNN();
++        IndexScaNN* idxscann = own(new IndexScaNN());
++        idxscann->own_fields = true;
++        idxscann->own_refine_index = true;
+         read_index_header(idxscann, f);
+         idxscann->base_index = read_index(f, io_flags);
+         bool with_raw_data;
+@@ -1206,7 +1216,9 @@ Index* read_index(IOReader* f, int io_flags) {
+         idxscann->own_refine_index = true;
+         idx = idxscann;
+     } else if (h == fourcc("IxRF")) {
+-        IndexRefine* idxrf = new IndexRefine();
++        IndexRefine* idxrf = own(new IndexRefine());
++        idxrf->own_fields = true;
++        idxrf->own_refine_index = true;
+         read_index_header(idxrf, f);
+         idxrf->base_index = read_index(f, io_flags);
+         idxrf->refine_index = read_index(f, io_flags);
+@@ -1215,9 +1227,11 @@ Index* read_index(IOReader* f, int io_flags) {
+             // then make a RefineFlat with it. Refine index may be a baseline
+             // ::faiss::IndexFlat{,IP,L2} or the knowhere Jaccard-aware subclass.
+             IndexRefine* idxrf_old = idxrf;
+-            idxrf = new IndexRefineFlat();
+-            *idxrf = *idxrf_old;
+-            delete idxrf_old;
++            auto promoted = std::make_unique<IndexRefineFlat>();
++            *static_cast<IndexRefine*>(promoted.get()) = *idxrf_old;
++            idxrf_old->own_fields = false;
++            idxrf_old->own_refine_index = false;
++            idxrf = own(promoted.release());
+         }
+         idxrf->own_fields = true;
+         idxrf->own_refine_index = true;
+@@ -1240,27 +1254,27 @@ Index* read_index(IOReader* f, int io_flags) {
+             idxhnsw = idxhnsw_rabitq_owner.get();
+         }
+         if (h == fourcc("IHNf"))
+-            idxhnsw = new IndexHNSWFlat();
++            idxhnsw = own(new IndexHNSWFlat());
+         if (h == fourcc("IHNp"))
+-            idxhnsw = new IndexHNSWPQ();
++            idxhnsw = own(new IndexHNSWPQ());
+         if (h == fourcc("IHNs"))
+-            idxhnsw = new IndexHNSWSQ();
++            idxhnsw = own(new IndexHNSWSQ());
+         if (h == fourcc("IHNc"))
+-            idxhnsw = new IndexHNSWCagra();
++            idxhnsw = own(new IndexHNSWCagra());
+         if (h == fourcc("IHN9"))
+-            idxhnsw = new IndexHNSWFlatCosine();
++            idxhnsw = own(new IndexHNSWFlatCosine());
+         if (h == fourcc("IHN8"))
+-            idxhnsw = new IndexHNSWSQCosine();
++            idxhnsw = own(new IndexHNSWSQCosine());
+         if (h == fourcc("IHNa"))
+-            idxhnsw = new IndexHNSWSQ4UniformCosine();
++            idxhnsw = own(new IndexHNSWSQ4UniformCosine());
+         if (h == fourcc("IHNb"))
+-            idxhnsw = new IndexHNSWSQ4UniformIP();
++            idxhnsw = own(new IndexHNSWSQ4UniformIP());
+         if (h == fourcc("IHN7"))
+-            idxhnsw = new IndexHNSWPQCosine();
++            idxhnsw = own(new IndexHNSWPQCosine());
+         if (h == fourcc("IHN6"))
+-            idxhnsw = new IndexHNSWProductResidualQuantizer();
++            idxhnsw = own(new IndexHNSWProductResidualQuantizer());
+         if (h == fourcc("IHN5"))
+-            idxhnsw = new IndexHNSWProductResidualQuantizerCosine();
++            idxhnsw = own(new IndexHNSWProductResidualQuantizerCosine());
+         read_index_header(idxhnsw, f);
+         if (h == fourcc("IHNc")) {
+             READ1(idxhnsw->keep_max_size_level0);
+@@ -1289,7 +1303,8 @@ Index* read_index(IOReader* f, int io_flags) {
+         if (h == fourcc("IHNs") &&
+             dynamic_cast<IndexBinaryScalarQuantizer*>(idxhnsw->storage) !=
+                     nullptr) {
+-            IndexHNSWBinary* newh = new IndexHNSWBinary();
++            auto newh_owner = std::make_unique<IndexHNSWBinary>();
++            auto* newh = newh_owner.get();
+             newh->d = idxhnsw->d;
+             newh->ntotal = idxhnsw->ntotal;
+             newh->is_trained = idxhnsw->is_trained;
+@@ -1299,12 +1314,12 @@ Index* read_index(IOReader* f, int io_flags) {
+             newh->own_fields = idxhnsw->own_fields;
+             idxhnsw->storage = nullptr;
+             idxhnsw->own_fields = false;
+-            delete idxhnsw;
++            read_owner.reset(newh_owner.release());
+             idxhnsw = newh;
+         }
+         idx = idxhnsw_rabitq_owner ? idxhnsw_rabitq_owner.release() : idxhnsw;
+     } else if (h == fourcc("IwPf")) {
+-        ::faiss::IndexIVFPQFastScan* ivpq = new ::faiss::IndexIVFPQFastScan();
++        ::faiss::IndexIVFPQFastScan* ivpq = own(new ::faiss::IndexIVFPQFastScan());
+         read_ivf_header(ivpq, f);
+         READ1(ivpq->by_residual);
+         READ1(ivpq->code_size);
+@@ -1316,7 +1331,8 @@ Index* read_index(IOReader* f, int io_flags) {
+         READ1(is_cosine_wire);
+         if (is_cosine_wire) {
+             // Factory: promote to IndexIVFPQFastScanCosine
+-            auto cosine_ivpq = new IndexIVFPQFastScanCosine();
++            auto cosine_owner = std::make_unique<IndexIVFPQFastScanCosine>();
++            auto* cosine_ivpq = cosine_owner.get();
+             // Transfer already-read IVF header state
+             cosine_ivpq->d = ivpq->d;
+             cosine_ivpq->ntotal = ivpq->ntotal;
+@@ -1336,7 +1352,7 @@ Index* read_index(IOReader* f, int io_flags) {
+             cosine_ivpq->implem = ivpq->implem;
+             cosine_ivpq->qbs2 = ivpq->qbs2;
+             cosine_ivpq->direct_map = std::move(ivpq->direct_map);
+-            delete ivpq;
++            read_owner.reset(cosine_owner.release());
+             READVECTOR(cosine_ivpq->inverse_norms_storage.inverse_l2_norms);
+             read_ProductQuantizer(&cosine_ivpq->pq, f);
+             read_InvertedLists(cosine_ivpq, f, io_flags);
+@@ -1369,7 +1385,7 @@ Index* read_index(IOReader* f, int io_flags) {
+         // ::faiss::IndexIVFRaBitQ, whose 1-bit code layout dropped the
+         // fork's cached sum_xb float. Read the old layout, then convert
+         // codes in memory to baseline's sign_bytes + 8-byte factor layout.
+-        auto ivrq = new IndexIVFRaBitQ();
++        auto ivrq = own(new IndexIVFRaBitQ());
+         read_ivf_header(ivrq, f);
+         read_RaBitQuantizer(&ivrq->rabitq, f, /*multi_bit=*/false);
+         size_t wire_code_size = 0;
+@@ -1411,7 +1427,7 @@ Index* read_index(IOReader* f, int io_flags) {
+     } else if (h == fourcc("Iwrq") || h == fourcc("Iwrr")) {
+         // Baseline IVFRaBitQ formats. Iwrq is baseline 1-bit (no nb_bits
+         // field); Iwrr is baseline multi-bit and does serialize nb_bits.
+-        auto ivrq = new IndexIVFRaBitQ();
++        auto ivrq = own(new IndexIVFRaBitQ());
+         read_ivf_header(ivrq, f);
+         read_RaBitQuantizer(&ivrq->rabitq, f, /*multi_bit=*/h == fourcc("Iwrr"));
+         READ1(ivrq->code_size);
+@@ -1440,7 +1456,11 @@ Index* read_index(IOReader* f, int io_flags) {
+                 fourcc_inv_printable(h).c_str());
+         idx = nullptr;
+     }
+-    return idx;
++    if (!read_owner) {
++        read_owner.reset(idx);
++    }
++    FAISS_THROW_IF_NOT(read_owner.get() == idx);
++    return read_owner.release();
+ }
+ 
+ Index* read_index(FILE* f, int io_flags) {
+@@ -1479,11 +1499,11 @@ VectorTransform* read_VectorTransform(const char* fname) {
+  **************************************************************/
+ 
+ static void read_InvertedLists(IndexBinaryIVF* ivf, IOReader* f, int io_flags) {
+-    ::faiss::InvertedLists* ils = read_InvertedLists(f, io_flags);
++    std::unique_ptr<::faiss::InvertedLists> ils(read_InvertedLists(f, io_flags));
+     FAISS_THROW_IF_NOT(
+             !ils ||
+             (ils->nlist == ivf->nlist && ils->code_size == ivf->code_size));
+-    ivf->invlists = ils;
++    ivf->invlists = ils.release();
+     ivf->own_invlists = true;
+ }
+ 
+@@ -1518,17 +1538,19 @@ IndexBinary* read_index_binary(IOReader* f, int io_flags) {
+     uint32_t h;
+     READ1(h);
+     if (h == fourcc("IBxF")) {
+-        IndexBinaryFlat* idxf = new IndexBinaryFlat();
++        auto owner = std::make_unique<IndexBinaryFlat>();
++        auto* idxf = owner.get();
+         read_index_binary_header(idxf, f);
+         read_vector(idxf->xb, f);
+         FAISS_THROW_IF_NOT(idxf->xb.size() == idxf->ntotal * idxf->code_size);
+         // leak!
+-        idx = idxf;
++        idx = owner.release();
+     } else if (h == fourcc("IBwF")) {
+-        IndexBinaryIVF* ivf = new IndexBinaryIVF();
++        auto owner = std::make_unique<IndexBinaryIVF>();
++        auto* ivf = owner.get();
+         read_binary_ivf_header(ivf, f);
+         read_InvertedLists(ivf, f, io_flags);
+-        idx = ivf;
++        idx = owner.release();
+     } else {
+         FAISS_THROW_FMT(
+                 "Index type %08x (\"%s\") not recognized",
+diff --git a/thirdparty/faiss/faiss/cppcontrib/knowhere/invlists/OnDiskInvertedLists.cpp b/thirdparty/faiss/faiss/cppcontrib/knowhere/invlists/OnDiskInvertedLists.cpp
+index 99089b24..31088dc7 100644
+--- a/thirdparty/faiss/faiss/cppcontrib/knowhere/invlists/OnDiskInvertedLists.cpp
++++ b/thirdparty/faiss/faiss/cppcontrib/knowhere/invlists/OnDiskInvertedLists.cpp
+@@ -371,7 +371,7 @@ OnDiskInvertedLists::~OnDiskInvertedLists() {
+     delete pf;
+ 
+     // unmap all lists
+-    if (ptr != nullptr) {
++    if (ptr != nullptr && !mapping_owner) {
+         int err = munmap(ptr, totsize);
+         if (err != 0) {
+             fprintf(stderr, "mumap error: %s", strerror(errno));
+@@ -805,40 +805,58 @@ void OnDiskInvertedListsIOHook::write(const ::faiss::InvertedLists* ils, IOWrite
+         size_t nlist,
+         size_t code_size,
+         const std::vector<size_t>& sizes) const {
+-    auto ails = new OnDiskInvertedLists();
++    auto owned = std::make_unique<OnDiskInvertedLists>();
++    auto* ails = owned.get();
+     ails->nlist = nlist;
+     ails->code_size = code_size;
+     ails->read_only = true;
+     ails->with_norm = io_flags & IO_FLAG_WITH_NORM;
+     ails->lists.resize(nlist);
+ 
+-    FileIOReader* reader = dynamic_cast<FileIOReader*>(f);
+-    FAISS_THROW_IF_NOT_MSG(reader, "mmap only supported for File objects");
+-    FILE* fdesc = reader->f;
+-    size_t o0 = ftell(fdesc);
+-    size_t o = o0;
+-    { // do the mmap
+-        struct stat buf;
+-        int ret = fstat(fileno(fdesc), &buf);
+-        FAISS_THROW_IF_NOT_FMT(ret == 0, "fstat failed: %s", strerror(errno));
+-        ails->totsize = buf.st_size;
+-        ails->ptr = (uint8_t*)mmap(
+-                nullptr,
+-                ails->totsize,
+-                PROT_READ,
+-                MAP_SHARED,
+-                fileno(fdesc),
+-                0);
+-        FAISS_THROW_IF_NOT_FMT(
+-                ails->ptr != MAP_FAILED, "could not mmap: %s", strerror(errno));
++    auto* mapped = dynamic_cast<MappedFileIOReader*>(f);
++    FILE* fdesc = nullptr;
++    size_t o = 0;
++    if (mapped) {
++        ails->mapping_owner = mapped->mmap_owner;
++        ails->ptr = static_cast<uint8_t*>(mapped->mmap_owner->data());
++        ails->totsize = mapped->mmap_owner->size();
++        o = mapped->pos;
++    } else {
++        FileIOReader* reader = dynamic_cast<FileIOReader*>(f);
++        FAISS_THROW_IF_NOT_MSG(reader, "mmap only supported for File objects");
++        fdesc = reader->f;
++        o = ftell(fdesc);
++        { // do the mmap
++            struct stat buf;
++            int ret = fstat(fileno(fdesc), &buf);
++            FAISS_THROW_IF_NOT_FMT(
++                    ret == 0, "fstat failed: %s", strerror(errno));
++            ails->totsize = buf.st_size;
++            ails->ptr = (uint8_t*)mmap(
++                    nullptr,
++                    ails->totsize,
++                    PROT_READ,
++                    MAP_SHARED,
++                    fileno(fdesc),
++                    0);
++            FAISS_THROW_IF_NOT_FMT(
++                    ails->ptr != MAP_FAILED,
++                    "could not mmap: %s",
++                    strerror(errno));
++        }
+     }
+-
+     FAISS_THROW_IF_NOT(o <= ails->totsize);
+ 
+     for (size_t i = 0; i < ails->nlist; i++) {
+         OnDiskInvertedLists::List& l = ails->lists[i];
+         l.size = l.capacity = sizes[i];
+         l.offset = o;
++        if (mapped && mapped->mmap_owner->external_owner) {
++            const size_t stride = sizeof(idx_t) + ails->code_size +
++                    (ails->with_norm ? sizeof(float) : 0);
++            FAISS_THROW_IF_NOT(stride >= ails->code_size && o <= ails->totsize);
++            FAISS_THROW_IF_NOT(l.size <= (ails->totsize - o) / stride);
++        }
+         if (ails->with_norm) {
+             o += l.size * (sizeof(idx_t) + ails->code_size + sizeof(float));
+         } else {
+@@ -846,9 +864,13 @@ void OnDiskInvertedListsIOHook::write(const ::faiss::InvertedLists* ils, IOWrite
+         }
+     }
+     // resume normal reading of file
+-    fseek(fdesc, o, SEEK_SET);
++    if (mapped) {
++        mapped->pos = o;
++    } else {
++        fseek(fdesc, o, SEEK_SET);
++    }
+ 
+-    return ails;
++    return owned.release();
+ }
+ 
+ }
+diff --git a/thirdparty/faiss/faiss/cppcontrib/knowhere/invlists/OnDiskInvertedLists.h b/thirdparty/faiss/faiss/cppcontrib/knowhere/invlists/OnDiskInvertedLists.h
+index d08361ae..89a66004 100644
+--- a/thirdparty/faiss/faiss/cppcontrib/knowhere/invlists/OnDiskInvertedLists.h
++++ b/thirdparty/faiss/faiss/cppcontrib/knowhere/invlists/OnDiskInvertedLists.h
+@@ -9,6 +9,7 @@
+ 
+ #pragma once
+ 
++#include <faiss/impl/mapped_io.h>
+ #include <list>
+ #include <typeinfo>
+ #include <vector>
+@@ -84,6 +85,7 @@ struct OnDiskInvertedLists : ::faiss::InvertedLists, NormInvertedLists {
+ 
+     std::string filename;
+     size_t totsize;
++    std::shared_ptr<MmappedFileMappingOwner> mapping_owner;
+     uint8_t* ptr;   // mmap base pointer
+     bool read_only; /// are inverted lists mapped read-only
+     bool with_norm = false;
+diff --git a/thirdparty/faiss/faiss/impl/mapped_io.cpp b/thirdparty/faiss/faiss/impl/mapped_io.cpp
+index 2582e6f5..fef7a874 100644
+--- a/thirdparty/faiss/faiss/impl/mapped_io.cpp
++++ b/thirdparty/faiss/faiss/impl/mapped_io.cpp
+@@ -253,15 +253,25 @@ MmappedFileMappingOwner::MmappedFileMappingOwner(FILE* f) {
+     p_impl = std::make_unique<MmappedFileMappingOwner::PImpl>(f);
+ }
+ 
++MmappedFileMappingOwner::MmappedFileMappingOwner(
++        void* data,
++        size_t size,
++        std::shared_ptr<void> owner)
++        : external_owner(std::move(owner)),
++          external_data(data),
++          external_size(size) {
++    FAISS_THROW_IF_NOT(external_owner && external_data && external_size);
++}
++
+ MmappedFileMappingOwner::~MmappedFileMappingOwner() = default;
+ 
+ //
+ void* MmappedFileMappingOwner::data() const {
+-    return p_impl->ptr;
++    return external_owner ? external_data : p_impl->ptr;
+ }
+ 
+ size_t MmappedFileMappingOwner::size() const {
+-    return p_impl->ptr_size;
++    return external_owner ? external_size : p_impl->ptr_size;
+ }
+ 
+ MappedFileIOReader::MappedFileIOReader(
+@@ -290,6 +300,13 @@ size_t MappedFileIOReader::mmap(void** ptr, size_t size, size_t nitems) {
+         return nitems;
+     }
+ 
++    if (mmap_owner->external_owner) {
++        FAISS_THROW_IF_NOT_MSG(
++                pos <= mmap_owner->size() &&
++                        nitems <= (mmap_owner->size() - pos) / size,
++                "external mapping read exceeds payload");
++    }
++
+     size_t actual_size = size * nitems;
+     if (pos + size * nitems > mmap_owner->size()) {
+         actual_size = mmap_owner->size() - pos;
+diff --git a/thirdparty/faiss/faiss/impl/mapped_io.h b/thirdparty/faiss/faiss/impl/mapped_io.h
+index 7a5da174..7b9ced34 100644
+--- a/thirdparty/faiss/faiss/impl/mapped_io.h
++++ b/thirdparty/faiss/faiss/impl/mapped_io.h
+@@ -20,6 +20,10 @@ namespace faiss {
+ struct MmappedFileMappingOwner : public MaybeOwnedVectorOwner {
+     explicit MmappedFileMappingOwner(const std::string& filename);
+     explicit MmappedFileMappingOwner(FILE* f);
++    MmappedFileMappingOwner(
++            void* data,
++            size_t size,
++            std::shared_ptr<void> owner);
+     ~MmappedFileMappingOwner();
+ 
+     void* data() const;
+@@ -27,6 +31,9 @@ struct MmappedFileMappingOwner : public MaybeOwnedVectorOwner {
+ 
+     struct PImpl;
+     std::unique_ptr<PImpl> p_impl;
++    std::shared_ptr<void> external_owner;
++    void* external_data = nullptr;
++    size_t external_size = 0;
+ };
+ 
+ // A deserializer that supports memory-mapped files.
+diff --git a/thirdparty/faiss/faiss/invlists/OnDiskInvertedLists.cpp b/thirdparty/faiss/faiss/invlists/OnDiskInvertedLists.cpp
+index 66b2568b..0e2106aa 100644
+--- a/thirdparty/faiss/faiss/invlists/OnDiskInvertedLists.cpp
++++ b/thirdparty/faiss/faiss/invlists/OnDiskInvertedLists.cpp
+@@ -370,7 +370,7 @@ OnDiskInvertedLists::~OnDiskInvertedLists() {
+     delete pf;
+ 
+     // unmap all lists
+-    if (ptr != nullptr) {
++    if (ptr != nullptr && !mapping_owner) {
+         int err = munmap(ptr, totsize);
+         if (err != 0) {
+             fprintf(stderr, "munmap error: %s", strerror(errno));
+@@ -781,27 +781,38 @@ InvertedLists* OnDiskInvertedListsIOHook::read_ArrayInvertedLists(
+     ails->read_only = true;
+     ails->lists.resize(nlist);
+ 
+-    FileIOReader* reader = dynamic_cast<FileIOReader*>(f);
+-    FAISS_THROW_IF_NOT_MSG(reader, "mmap only supported for File objects");
+-    FILE* fdesc = reader->f;
+-    size_t o0 = ftell(fdesc);
+-    size_t o = o0;
+-    { // do the mmap
+-        struct stat buf;
+-        int ret = fstat(fileno(fdesc), &buf);
+-        FAISS_THROW_IF_NOT_FMT(ret == 0, "fstat failed: %s", strerror(errno));
+-        ails->totsize = buf.st_size;
+-        ails->ptr = (uint8_t*)mmap(
+-                nullptr,
+-                ails->totsize,
+-                PROT_READ,
+-                MAP_SHARED,
+-                fileno(fdesc),
+-                0);
+-        FAISS_THROW_IF_NOT_FMT(
+-                ails->ptr != MAP_FAILED, "could not mmap: %s", strerror(errno));
++    auto* mapped = dynamic_cast<MappedFileIOReader*>(f);
++    FILE* fdesc = nullptr;
++    size_t o = 0;
++    if (mapped) {
++        ails->mapping_owner = mapped->mmap_owner;
++        ails->ptr = static_cast<uint8_t*>(mapped->mmap_owner->data());
++        ails->totsize = mapped->mmap_owner->size();
++        o = mapped->pos;
++    } else {
++        FileIOReader* reader = dynamic_cast<FileIOReader*>(f);
++        FAISS_THROW_IF_NOT_MSG(reader, "mmap only supported for File objects");
++        fdesc = reader->f;
++        o = ftell(fdesc);
++        { // do the mmap
++            struct stat buf;
++            int ret = fstat(fileno(fdesc), &buf);
++            FAISS_THROW_IF_NOT_FMT(
++                    ret == 0, "fstat failed: %s", strerror(errno));
++            ails->totsize = buf.st_size;
++            ails->ptr = (uint8_t*)mmap(
++                    nullptr,
++                    ails->totsize,
++                    PROT_READ,
++                    MAP_SHARED,
++                    fileno(fdesc),
++                    0);
++            FAISS_THROW_IF_NOT_FMT(
++                    ails->ptr != MAP_FAILED,
++                    "could not mmap: %s",
++                    strerror(errno));
++        }
+     }
+-
+     FAISS_THROW_IF_NOT(o <= ails->totsize);
+ 
+     for (size_t i = 0; i < ails->nlist; i++) {
+@@ -823,7 +834,11 @@ InvertedLists* OnDiskInvertedListsIOHook::read_ArrayInvertedLists(
+                 ails->totsize);
+     }
+     // resume normal reading of file
+-    fseek(fdesc, o, SEEK_SET);
++    if (mapped) {
++        mapped->pos = o;
++    } else {
++        fseek(fdesc, o, SEEK_SET);
++    }
+ 
+     return ails.release();
+ }
+diff --git a/thirdparty/faiss/faiss/invlists/OnDiskInvertedLists.h b/thirdparty/faiss/faiss/invlists/OnDiskInvertedLists.h
+index feb8765a..f1ab6e33 100644
+--- a/thirdparty/faiss/faiss/invlists/OnDiskInvertedLists.h
++++ b/thirdparty/faiss/faiss/invlists/OnDiskInvertedLists.h
+@@ -10,6 +10,7 @@
+ #ifndef FAISS_ON_DISK_INVERTED_LISTS_H
+ #define FAISS_ON_DISK_INVERTED_LISTS_H
+ 
++#include <faiss/impl/mapped_io.h>
+ #include <list>
+ #include <typeinfo>
+ #include <vector>
+@@ -75,6 +76,7 @@ struct OnDiskInvertedLists : InvertedLists {
+ 
+     std::string filename;
+     size_t totsize;
++    std::shared_ptr<MmappedFileMappingOwner> mapping_owner;
+     uint8_t* ptr;   // mmap base pointer
+     bool read_only; /// are inverted lists mapped read-only
+ 
+diff --git a/thirdparty/hnswlib/hnswlib/hnswalg.h b/thirdparty/hnswlib/hnswlib/hnswalg.h
+index 8b4e443f..bfe1bb38 100644
+--- a/thirdparty/hnswlib/hnswlib/hnswalg.h
++++ b/thirdparty/hnswlib/hnswlib/hnswalg.h
+@@ -187,7 +187,8 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
+ 
+     ~HierarchicalNSW() {
+         if (mmap_enabled_) {
+-            munmap(map_, map_size_);
++            if (!external_mapping_.owner)
++                munmap(map_, map_size_);
+         } else {
+             free(data_level0_memory_);
+             if (metric_type_ == Metric::COSINE) {
+@@ -195,7 +196,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
+             }
+         }
+ 
+-        for (tableint i = 0; i < cur_element_count; i++) {
++        for (size_t i = 0; linkLists_ && i < element_levels_.size(); i++) {
+             if (element_levels_[i] > 0)
+                 free(linkLists_[i]);
+         }
+@@ -206,11 +207,11 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
+     }
+ 
+     // used for free resource
+-    SpaceInterface<dist_t>* space_;
+-    size_t metric_type_;  // 0:L2, 1:IP, 2:COSINE
++    SpaceInterface<dist_t>* space_ = nullptr;
++    size_t metric_type_ = Metric::UNKNOWN;  // 0:L2, 1:IP, 2:COSINE
+ 
+     size_t max_elements_;
+-    size_t cur_element_count;
++    size_t cur_element_count = 0;
+     size_t size_data_per_element_;
+     size_t size_links_per_element_;
+     size_t num_deleted_;
+@@ -223,7 +224,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
+     double mult_, revSize_;
+     int maxlevel_;
+ 
+-    VisitedListPool* visited_list_pool_;
++    VisitedListPool* visited_list_pool_ = nullptr;
+     std::mutex cur_element_count_guard_;
+ 
+     std::vector<std::mutex> link_list_locks_;
+@@ -237,9 +238,9 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
+     size_t size_links_level0_;
+     size_t offsetData_, offsetSQData_, offsetLevel0_;
+ 
+-    char* data_level0_memory_;
+-    float* data_norm_l2_;  // vector's l2 norm
+-    char** linkLists_;
++    char* data_level0_memory_ = nullptr;
++    float* data_norm_l2_ = nullptr;  // vector's l2 norm
++    char** linkLists_ = nullptr;
+     std::vector<int> element_levels_;
+ 
+     size_t data_size_;
+@@ -253,8 +254,9 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
+     std::default_random_engine update_probability_generator_;
+ 
+     bool mmap_enabled_{false};
+-    char* map_;
+-    size_t map_size_;
++    knowhere::MappedMemory external_mapping_;
++    char* map_ = nullptr;
++    size_t map_size_ = 0;
+ 
+     float alpha_ = 0.0f;
+ 
+@@ -779,10 +781,15 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
+ 
+     void
+     loadIndex(const std::string& location, const knowhere::Config& config, size_t max_elements_i = 0) {
+-        using knowhere::readBinaryPOD;
++        const auto readBinaryPOD = [](auto& reader, auto& value) {
++            auto bytes = reader.read(reinterpret_cast<char*>(&value), sizeof(value));
++            if (reader.mapping().owner && bytes != sizeof(value))
++                throw std::runtime_error("truncated external HNSW header");
++        };
+         auto cfg = static_cast<const knowhere::BaseConfig&>(config);
+ 
+-        auto input = knowhere::FileReader(location);
++        auto input = knowhere::FileReader(location, false,
++            cfg.enable_mmap.value_or(false) ? cfg.mmap_provider : nullptr);
+         map_size_ = input.size();
+         int map_flags = MAP_SHARED;
+         if (cfg.enable_mmap_pop.has_value() && cfg.enable_mmap_pop.value()) {
+@@ -790,8 +797,13 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
+             map_flags |= MAP_POPULATE;
+ #endif
+         }
+-        map_ = static_cast<char*>(mmap(nullptr, map_size_, PROT_READ, map_flags, input.descriptor(), 0));
+-        madvise(map_, map_size_, MADV_RANDOM);
++        if (cfg.enable_mmap.value_or(false) && cfg.mmap_provider) {
++            external_mapping_ = input.mapping();
++            map_ = static_cast<char*>(external_mapping_.data);
++        } else {
++            map_ = static_cast<char*>(mmap(nullptr, map_size_, PROT_READ, map_flags, input.descriptor(), 0));
++            madvise(map_, map_size_, MADV_RANDOM);
++        }
+ 
+         size_t dim;
+         readBinaryPOD(input, metric_type_);
+@@ -829,6 +841,8 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
+         readBinaryPOD(input, max_elements_);
+         readBinaryPOD(input, cur_element_count);
+ 
++        if (external_mapping_.owner && cur_element_count > max_elements_)
++            throw std::runtime_error("invalid HNSW element count");
+         size_t max_elements = max_elements_i;
+         if (max_elements < cur_element_count) {
+             max_elements = max_elements_;
+@@ -852,6 +866,24 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
+         readBinaryPOD(input, mult_);
+         readBinaryPOD(input, ef_construction_);
+ 
++        if (external_mapping_.owner) {
++            auto payload_offset = input.offset();
++            if (payload_offset < 0 || static_cast<size_t>(payload_offset) > map_size_ || size_data_per_element_ == 0 ||
++                cur_element_count > (map_size_ - payload_offset) / size_data_per_element_ ||
++                offsetData_ > size_data_per_element_ || maxM_ == 0 || maxM0_ == 0 ||
++                maxM_ > (std::numeric_limits<size_t>::max() - sizeof(linklistsizeint)) / sizeof(tableint) ||
++                maxM0_ > (std::numeric_limits<size_t>::max() - sizeof(linklistsizeint)) / sizeof(tableint))
++                throw std::runtime_error("invalid HNSW payload bounds");
++            if constexpr (has_raw_data) {
++                if (data_size_ > size_data_per_element_ - offsetData_)
++                    throw std::runtime_error("invalid HNSW vector offset");
++            }
++            const auto payload_bytes = cur_element_count * size_data_per_element_;
++            if (metric_type_ == Metric::COSINE &&
++                cur_element_count > (map_size_ - payload_offset - payload_bytes) / sizeof(float))
++                throw std::runtime_error("invalid HNSW norm payload");
++        }
++
+         if (cfg.enable_mmap.has_value() && cfg.enable_mmap.value()) {
+             mmap_enabled_ = true;
+             // For HNSW, we only mmap the data part, but not the linked lists,
+@@ -881,7 +913,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
+ 
+         visited_list_pool_ = new VisitedListPool(max_elements);
+ 
+-        linkLists_ = (char**)malloc(sizeof(void*) * max_elements);  // NOLINT
++        linkLists_ = (char**)calloc(max_elements, sizeof(void*));  // NOLINT
+         if (linkLists_ == nullptr) {
+             throw std::runtime_error("Not enough memory: loadIndex failed to allocate linklists");
+         }
+@@ -891,6 +923,12 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
+         for (size_t i = 0; i < cur_element_count; i++) {
+             unsigned int linkListSize;
+             readBinaryPOD(input, linkListSize);
++            if (external_mapping_.owner) {
++                auto offset = input.offset();
++                if (offset < 0 || static_cast<size_t>(offset) > map_size_ || linkListSize > map_size_ - offset ||
++                    linkListSize % size_links_per_element_ != 0)
++                    throw std::runtime_error("invalid HNSW graph payload");
++            }
+             if (linkListSize == 0) {
+                 element_levels_[i] = 0;
+                 linkLists_[i] = nullptr;
+@@ -900,7 +938,9 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
+                 if (linkLists_[i] == nullptr) {
+                     throw std::runtime_error("Not enough memory: loadIndex failed to allocate linklist");
+                 }
+-                input.read(linkLists_[i], linkListSize);
++                auto bytes = input.read(linkLists_[i], linkListSize);
++                if (external_mapping_.owner && bytes != linkListSize)
++                    throw std::runtime_error("truncated external HNSW graph payload");
+             }
+         }
+     }
+diff --git a/include/knowhere/faiss_mmap.h b/include/knowhere/faiss_mmap.h
+new file mode 100644
+index 00000000..dc2d97e9
+--- /dev/null
++++ b/include/knowhere/faiss_mmap.h
+@@ -0,0 +1,25 @@
++// Copyright (C) 2019-2026 Zilliz. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance
++// with the License. You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
++// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
++// specific language governing permissions and limitations under the License.
++
++#pragma once
++#include <faiss/impl/mapped_io.h>
++
++#include "knowhere/mmap_provider.h"
++namespace knowhere {
++inline std::shared_ptr<faiss::MmappedFileMappingOwner>
++MakeFaissMapping(const std::string& filename, const std::shared_ptr<MmapProvider>& provider) {
++    if (!provider) {
++        return std::make_shared<faiss::MmappedFileMappingOwner>(filename);
++    }
++    auto view = provider->MapFile(filename);
++    return std::make_shared<faiss::MmappedFileMappingOwner>(view.data, view.size, std::move(view.owner));
++}
++}  // namespace knowhere
+diff --git a/include/knowhere/mmap_provider.h b/include/knowhere/mmap_provider.h
+new file mode 100644
+index 00000000..879fa9e1
+--- /dev/null
++++ b/include/knowhere/mmap_provider.h
+@@ -0,0 +1,32 @@
++// Copyright (C) 2019-2026 Zilliz. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance
++// with the License. You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
++// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
++// specific language governing permissions and limitations under the License.
++
++#pragma once
++#include <cstddef>
++#include <memory>
++#include <string>
++
++namespace knowhere {
++// Returned views retain their allocation independently of the provider.
++struct MappedMemory {
++    std::shared_ptr<void> owner;
++    void* data = nullptr;
++    size_t size = 0;
++};
++class MmapProvider {
++ public:
++    virtual ~MmapProvider() = default;
++    virtual MappedMemory
++    MapFile(const std::string& filename) = 0;
++    virtual MappedMemory
++    Allocate(size_t bytes) = 0;
++};
++}  // namespace knowhere

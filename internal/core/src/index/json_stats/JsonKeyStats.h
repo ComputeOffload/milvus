@@ -570,6 +570,9 @@ class JsonKeyStats : public ScalarIndex<std::string> {
     LoadMetaFile(const std::string& meta_file_path);
 
     void
+    LoadMetaFromStorage(const std::string& meta_file_path);
+
+    void
     AddKeyStats(const std::vector<std::string>& path,
                 JSONType type,
                 const std::string& value,

@@ -23,6 +23,7 @@
 #include <utility>
 #include "common/EasyAssert.h"
 #include "storage/FileWriter.h"
+#include "storage/DaxRegionManager.h"
 
 namespace milvus {
 class ChunkTarget {
@@ -43,6 +44,7 @@ class ChunkTarget {
      * @brief finish writing and return the data pointer to the caller
      * @note owning targets retain fallback cleanup until TransferOwnership()
      *       is called after the caller has installed its own owner
+     *       (DAX targets instead share memory() with the published guard)
      * @note no write() should be called after release()
      * @return the data pointer
      */
@@ -146,6 +148,27 @@ class MemChunkTarget : public ChunkTarget {
     char* data_{nullptr};
     size_t cap_;
     size_t size_ = 0;
+};
+
+class DaxChunkTarget : public ChunkTarget {
+ public:
+    DaxChunkTarget(storage::DaxRegionManager& allocator, size_t capacity);
+    DaxChunkTarget(const DaxChunkTarget&) = delete;
+    DaxChunkTarget&
+    operator=(const DaxChunkTarget&) = delete;
+    void
+    write(const void* data, size_t size) override;
+    char*
+    release() override;
+    size_t
+    tell() override;
+    storage::MmapMemoryView
+    memory() const;
+
+ private:
+    storage::MmapMemoryView memory_;
+    size_t written_{0};
+    bool released_{false};
 };
 
 }  // namespace milvus

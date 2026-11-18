@@ -54,6 +54,7 @@
 #include "pb/schema.pb.h"
 #include "storage/DiskFileManagerImpl.h"
 #include "storage/FileWriter.h"
+#include "storage/IndexPayloadWriter.h"
 #include "storage/IndexEntryReader.h"
 #include "storage/IndexEntryWriter.h"
 #include "storage/MemFileManagerImpl.h"
@@ -362,8 +363,6 @@ ScalarIndexSort<T>::SetupMmapFromData(
                          ? disk_file_manager_->GetLocalIndexObjectPrefix() +
                                STLSORT_INDEX_FILE_NAME
                          : MMAP_PATH_FOR_TEST;
-    std::filesystem::create_directories(
-        std::filesystem::path(mmap_filepath_).parent_path());
 
     auto aligned_size =
         ((size + SCALAR_SORT_ALIGNMENT - 1) / SCALAR_SORT_ALIGNMENT) *
@@ -371,8 +370,11 @@ ScalarIndexSort<T>::SetupMmapFromData(
 
     // Write data to file with alignment padding
     {
-        auto file_writer = storage::FileWriter(
-            mmap_filepath_, storage::io::GetPriorityFromLoadPriority(priority));
+        auto file_writer = storage::IndexPayloadWriter(
+            this->index_mmap_,
+            mmap_filepath_,
+            aligned_size + SCALAR_SORT_MMAP_INDEX_PADDING,
+            storage::io::GetPriorityFromLoadPriority(priority));
         file_writer.Write(data, size);
 
         if (aligned_size > size) {
@@ -389,20 +391,18 @@ ScalarIndexSort<T>::SetupMmapFromData(
     data_size_ = size;
     try {
         // mmap the file
-        auto file = File::Open(mmap_filepath_, O_RDONLY);
-        mmap_data_ = static_cast<char*>(mmap(
-            NULL, mmap_size_, PROT_READ, MAP_PRIVATE, file.Descriptor(), 0));
+
+        mmap_data_ = static_cast<char*>(
+            this->index_mmap_->MapPath(mmap_filepath_, mmap_size_));
 
         if (mmap_data_ == MAP_FAILED) {
-            file.Close();
             ThrowInfo(ErrorCode::UnexpectedError,
                       "failed to mmap: {}",
                       strerror(errno));
         }
-
-        file.Close();
     } catch (...) {
-        remove(mmap_filepath_.c_str());
+        if (!this->index_mmap_->IsDax())
+            remove(mmap_filepath_.c_str());
         throw;
     }
 }
@@ -469,6 +469,7 @@ ScalarIndexSort<T>::LoadWithoutAssemble(const BinarySet& index_binary,
     is_built_ = true;
     ComputeByteSize();
 
+    this->FinalizeLoadResourceUsage();
     LOG_INFO("load ScalarIndexSort done, field_id: {}, is_mmap:{}",
              field_id_,
              is_mmap_);
@@ -797,7 +798,10 @@ ScalarIndexSort<T>::PlanLoad(const storage::IndexEntryDirectory& directory,
                                    STLSORT_INDEX_FILE_NAME
                              : MMAP_PATH_FOR_TEST;
         context->index_data_file = std::make_shared<storage::IndexFileTarget>(
-            mmap_path, MmapFileSize(context->index_data_bytes), true);
+            mmap_path,
+            MmapFileSize(context->index_data_bytes),
+            true,
+            this->index_mmap_);
         plan.entries.push_back(storage::EntryLoadPlan{
             "index_data",
             storage::FileEntryTarget{context->index_data_file,
@@ -855,7 +859,7 @@ ScalarIndexSort<T>::PlanLoad(const storage::IndexEntryDirectory& directory,
                  : MMAP_PATH_FOR_TEST) +
             "stlsort-meta";
         context->offsets_file = std::make_shared<storage::IndexFileTarget>(
-            mmap_meta_path, context->offsets_bytes, true);
+            mmap_meta_path, context->offsets_bytes, true, this->index_mmap_);
         plan.entries.push_back(storage::EntryLoadPlan{
             "idx_to_offsets",
             storage::FileEntryTarget{
@@ -893,12 +897,14 @@ ScalarIndexSort<T>::FinishLoadAsync(IndexLoadPlan& plan, const Config& config) {
     char* new_mmap_meta_data = nullptr;
     auto mmap_data_guard = folly::makeGuard([&]() {
         if (new_mmap_data != nullptr && new_mmap_data != MAP_FAILED) {
-            munmap(new_mmap_data, context->index_data_file->file_size);
+            this->index_mmap_->Unmap(new_mmap_data,
+                                     context->index_data_file->file_size);
         }
     });
     auto mmap_meta_guard = folly::makeGuard([&]() {
         if (new_mmap_meta_data != nullptr && new_mmap_meta_data != MAP_FAILED) {
-            munmap(new_mmap_meta_data, context->offsets_file->file_size);
+            this->index_mmap_->Unmap(new_mmap_meta_data,
+                                     context->offsets_file->file_size);
         }
     });
 
@@ -910,16 +916,11 @@ ScalarIndexSort<T>::FinishLoadAsync(IndexLoadPlan& plan, const Config& config) {
         AssertInfo(context->index_data_file != nullptr &&
                        context->index_data_file->Prepared(),
                    "ScalarIndexSort index_data mmap target is not prepared");
-        auto file = File::Open(context->index_data_file->path, O_RDONLY);
-        new_mmap_data =
-            static_cast<char*>(mmap(nullptr,
-                                    context->index_data_file->file_size,
-                                    PROT_READ,
-                                    MAP_PRIVATE,
-                                    file.Descriptor(),
-                                    0));
+
+        new_mmap_data = static_cast<char*>(
+            this->index_mmap_->MapPath(context->index_data_file->path,
+                                       context->index_data_file->file_size));
         const auto mmap_errno = errno;
-        file.Close();
         if (new_mmap_data == MAP_FAILED) {
             ThrowInfo(ErrorCode::MmapError,
                       "failed to mmap ScalarIndexSort index_data: {}",
@@ -939,16 +940,10 @@ ScalarIndexSort<T>::FinishLoadAsync(IndexLoadPlan& plan, const Config& config) {
             AssertInfo(context->offsets_file != nullptr &&
                            context->offsets_file->Prepared(),
                        "ScalarIndexSort offsets mmap target is not prepared");
-            auto file = File::Open(context->offsets_file->path, O_RDONLY);
-            new_mmap_meta_data =
-                static_cast<char*>(mmap(nullptr,
-                                        context->offsets_file->file_size,
-                                        PROT_READ,
-                                        MAP_PRIVATE,
-                                        file.Descriptor(),
-                                        0));
+
+            new_mmap_meta_data = static_cast<char*>(this->index_mmap_->MapPath(
+                context->offsets_file->path, context->offsets_file->file_size));
             const auto mmap_errno = errno;
-            file.Close();
             if (new_mmap_meta_data == MAP_FAILED) {
                 ThrowInfo(ErrorCode::MmapError,
                           "failed to mmap ScalarIndexSort idx_to_offsets: {}",
@@ -1056,13 +1051,13 @@ ScalarIndexSort<T>::LoadEntries(storage::IndexEntryReader& reader,
                              ? disk_file_manager_->GetLocalIndexObjectPrefix() +
                                    STLSORT_INDEX_FILE_NAME
                              : MMAP_PATH_FOR_TEST;
-        std::filesystem::create_directories(
-            std::filesystem::path(mmap_filepath_).parent_path());
 
         size_t total_data_size = 0;
         {
-            auto file_writer = storage::FileWriter(
+            auto file_writer = storage::IndexPayloadWriter(
+                this->index_mmap_,
                 mmap_filepath_,
+                MmapFileSize(reader.GetEntrySize("index_data")),
                 storage::io::GetPriorityFromLoadPriority(load_priority));
 
             reader.ReadEntryStream("index_data",
@@ -1086,16 +1081,14 @@ ScalarIndexSort<T>::LoadEntries(storage::IndexEntryReader& reader,
             mmap_size_ = aligned_size + SCALAR_SORT_MMAP_INDEX_PADDING;
         }
 
-        auto file = File::Open(mmap_filepath_, O_RDONLY);
-        mmap_data_ = static_cast<char*>(mmap(
-            NULL, mmap_size_, PROT_READ, MAP_PRIVATE, file.Descriptor(), 0));
+        mmap_data_ = static_cast<char*>(
+            this->index_mmap_->MapPath(mmap_filepath_, mmap_size_));
         if (mmap_data_ == MAP_FAILED) {
-            file.Close();
-            remove(mmap_filepath_.c_str());
+            if (!this->index_mmap_->IsDax())
+                remove(mmap_filepath_.c_str());
             ThrowInfo(
                 ErrorCode::MmapError, "failed to mmap: {}", strerror(errno));
         }
-        file.Close();
     } else {
         // Stream index_data entry to pre-allocated memory
         data_.resize(index_size);
@@ -1149,14 +1142,14 @@ ScalarIndexSort<T>::LoadEntries(storage::IndexEntryReader& reader,
                  ? disk_file_manager_->GetLocalIndexObjectPrefix()
                  : MMAP_PATH_FOR_TEST) +
             "stlsort-meta";
-        std::filesystem::create_directories(
-            std::filesystem::path(mmap_meta_filepath_).parent_path());
 
         auto offsets_bytes = get_idx_to_offsets_bytes();
 
         {
-            auto fw = storage::FileWriter(
+            auto fw = storage::IndexPayloadWriter(
+                this->index_mmap_,
                 mmap_meta_filepath_,
+                offsets_bytes,
                 storage::io::GetPriorityFromLoadPriority(load_priority));
 
             reader.ReadEntryStream(
@@ -1166,21 +1159,16 @@ ScalarIndexSort<T>::LoadEntries(storage::IndexEntryReader& reader,
         }
 
         mmap_meta_size_ = offsets_bytes;
-        auto meta_file = File::Open(mmap_meta_filepath_, O_RDONLY);
-        mmap_meta_data_ = static_cast<char*>(mmap(NULL,
-                                                  mmap_meta_size_,
-                                                  PROT_READ,
-                                                  MAP_PRIVATE,
-                                                  meta_file.Descriptor(),
-                                                  0));
+
+        mmap_meta_data_ = static_cast<char*>(
+            this->index_mmap_->MapPath(mmap_meta_filepath_, mmap_meta_size_));
         if (mmap_meta_data_ == MAP_FAILED) {
-            meta_file.Close();
-            remove(mmap_meta_filepath_.c_str());
+            if (!this->index_mmap_->IsDax())
+                remove(mmap_meta_filepath_.c_str());
             ThrowInfo(ErrorCode::MmapError,
                       "failed to mmap meta: {}",
                       strerror(errno));
         }
-        meta_file.Close();
 
         idx_to_offsets_ptr_ = reinterpret_cast<const int32_t*>(mmap_meta_data_);
         idx_to_offsets_size_ = offsets_bytes / sizeof(int32_t);

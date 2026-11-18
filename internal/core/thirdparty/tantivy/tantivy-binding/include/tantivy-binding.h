@@ -126,6 +126,20 @@ struct RustResult {
 
 using SetBitsetFn = void(*)(void*, const uint32_t*, uintptr_t);
 
+struct ExternalMapping {
+  const uint8_t *data;
+  uintptr_t len;
+  void *owner;
+  void (*release)(void*);
+};
+
+struct ExternalMappingProvider {
+  void *context;
+  bool (*map)(void*, const uint8_t*, uintptr_t, ExternalMapping*);
+  void (*release)(void*);
+  bool (*exists)(void*, const uint8_t*, uintptr_t);
+};
+
 using RegexMatchFn = bool(*)(void*, const uint8_t*, uintptr_t);
 
 struct TantivyToken {
@@ -175,6 +189,10 @@ RustResult tantivy_create_ngram_writer(const char *field_name,
                                        uintptr_t max_gram,
                                        uintptr_t num_threads,
                                        uintptr_t overall_memory_budget_in_bytes);
+
+RustResult tantivy_load_index_external(const char *path,
+                                       SetBitsetFn set_bitset,
+                                       ExternalMappingProvider provider);
 
 RustResult tantivy_load_index(const char *path, bool load_in_mmap, SetBitsetFn set_bitset);
 

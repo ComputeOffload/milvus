@@ -14,7 +14,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "storage/MmapResourceUsage.h"
 #include "segcore/storagev2translator/ManifestGroupTranslator.h"
+#include "storage/MmapManager.h"
 
 #include <algorithm>
 #include <atomic>
@@ -111,7 +113,7 @@ ManifestGroupTranslator::ManifestGroupTranslator(
       field_metas_(field_metas),
       mmap_dir_path_(mmap_dir_path),
       meta_(num_fields,
-            use_mmap ? milvus::cachinglayer::StorageType::DISK
+            use_mmap ? milvus::storage::MmapStorageType()
                      : milvus::cachinglayer::StorageType::MEMORY,
             milvus::cachinglayer::CellIdMappingMode::IDENTICAL,
             milvus::segcore::getCellDataType(
@@ -153,6 +155,8 @@ ManifestGroupTranslator::ManifestGroupTranslator(
       load_priority_(load_priority),
       enable_async_load_(enable_async_load),
       async_read_window_bytes_(StorageV2AsyncLoadReadWindowSizeBytes()) {
+    meta_.publication_gate =
+        storage::MmapManager::GetInstance().GetPublicationGate();
     auto rows_result = chunk_reader_->get_chunk_rows();
     if (!rows_result.ok()) {
         auto error = milvus_storage::ToSegcoreError(rows_result.status());
@@ -497,7 +501,7 @@ ManifestGroupTranslator::ManifestGroupTranslator(
             milvus::cachinglayer::LoadingOverheadConfig{
                 milvus::cachinglayer::LoadingOverheadGroupBinding{
                     std::move(memory_group), max_memory_runtime_unit},
-                use_mmap_
+                use_mmap_ && !milvus::storage::UsesDaxMmap()
                     ? std::make_optional(
                           milvus::cachinglayer::LoadingOverheadGroupBinding{
                               storage::LoadFileOverheadController::GetInstance()
@@ -526,7 +530,8 @@ ManifestGroupTranslator::estimated_byte_size_of_cell(
     auto overhead_sz = loading_overhead_bytes(cell_sz);
 
     if (use_mmap_) {
-        return {{0, cell_sz}, {overhead_sz, cell_sz}};
+        return {milvus::storage::MmapPayloadUsage(cell_sz),
+                {overhead_sz, milvus::storage::UsesDaxMmap() ? 0 : cell_sz}};
     } else {
         return {{cell_sz, 0}, {overhead_sz, 0}};
     }
@@ -573,10 +578,11 @@ ManifestGroupTranslator::get_cells(
              loading_overhead_bytes(meta_.chunk_memory_size_[cid])});
     }
 
-    if (enable_async_load_) {
-        return get_cells_via_async_pipeline(ctx, std::move(cell_specs));
-    }
-    return get_cells_legacy(ctx, cids, std::move(cell_specs));
+    auto cells = enable_async_load_
+                     ? get_cells_via_async_pipeline(ctx, std::move(cell_specs))
+                     : get_cells_legacy(ctx, cids, std::move(cell_specs));
+    storage::MmapManager::GetInstance().CheckHealthy();
+    return cells;
 }
 
 std::vector<ManifestGroupTranslator::CellResult>
@@ -779,6 +785,16 @@ ManifestGroupTranslator::load_group_chunk(
         // Memory mode
         chunks = create_group_chunk(
             field_ids, field_metas, array_vecs, mmap_populate_);
+    } else if (auto allocator =
+                   storage::MmapManager::GetInstance().GetDaxAllocator()) {
+        chunks = create_group_chunk(field_ids,
+                                    field_metas,
+                                    array_vecs,
+                                    false,
+                                    "",
+                                    load_priority_,
+                                    writeback_mode_,
+                                    allocator);
     } else {
         // Mmap mode — use unique generation suffix to avoid truncating files
         // that old MAP_SHARED mmaps still reference (see #48658).

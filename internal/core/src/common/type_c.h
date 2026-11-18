@@ -131,6 +131,8 @@ typedef struct CMmapConfig {
     bool mmap_writeback;
     bool json_stats_enable_mmap;
     const char* json_stats_mmap_path;
+    const char* backend;
+    const char* dax_path;
 } CMmapConfig;
 
 typedef struct CTraceConfig {

@@ -20,6 +20,7 @@
 #include "common/init_c.h"
 #include "common/PrometheusClient.h"
 #include "monitor_c.h"
+#include "monitor/DaxMetrics.h"
 #include "storage/LoadAdmissionController.h"
 
 char*
@@ -38,6 +39,7 @@ GetCoreMetrics() {
         static_cast<void>(milvus::cachinglayer::monitor::
                               collect_cache_shard_disk_usage_stats());
         auto str = milvus::monitor::getPrometheusClient().GetMetrics();
+        str += milvus::monitor::GetDaxMetrics();
         auto len = str.length();
         char* res = static_cast<char*>(malloc(len + 1));
         if (res == nullptr) {

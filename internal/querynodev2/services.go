@@ -42,6 +42,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/client/handler/registry"
 	"github.com/milvus-io/milvus/internal/util/analyzer"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
+	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/searchutil/scheduler"
 	streamingstatus "github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/internal/util/streamrpc"
@@ -81,7 +82,11 @@ func (node *QueryNode) GetComponentStates(ctx context.Context, req *milvuspb.Get
 		Status: merr.Success(),
 	}
 
+	// Keep the lifetime active so existing segments can still be released.
 	code := node.lifetime.GetState()
+	if code == commonpb.StateCode_Healthy && initcore.CheckMmapHealth() != nil {
+		code = commonpb.StateCode_Abnormal
+	}
 	nodeID := common.NotRegisteredID
 
 	if node.session != nil && node.session.Registered() {
@@ -126,7 +131,7 @@ func (node *QueryNode) GetStatistics(ctx context.Context, req *querypb.GetStatis
 	)
 	log.Debug(ctx, "received GetStatisticsRequest")
 
-	if err := node.lifetime.Add(merr.IsHealthy); err != nil {
+	if err := node.addQueryReadiness(); err != nil {
 		return &internalpb.GetStatisticsResponse{
 			Status: merr.Status(err),
 		}, nil
@@ -195,7 +200,7 @@ func (node *QueryNode) WatchDmChannels(ctx context.Context, req *querypb.WatchDm
 	)
 
 	// check node healthy
-	if err := node.lifetime.Add(merr.IsHealthy); err != nil {
+	if err := node.addQueryReadiness(); err != nil {
 		return merr.Status(err), nil
 	}
 	defer node.lifetime.Done()
@@ -486,7 +491,7 @@ func (node *QueryNode) LoadSegments(ctx context.Context, req *querypb.LoadSegmen
 		mlog.Bool("needTransfer", req.GetNeedTransfer()),
 		mlog.String("loadScope", req.GetLoadScope().String()))
 	// check node healthy
-	if err := node.lifetime.Add(merr.IsHealthy); err != nil {
+	if err := node.addQueryReadiness(); err != nil {
 		return merr.Status(err), nil
 	}
 	defer node.lifetime.Done()
@@ -601,7 +606,7 @@ func (node *QueryNode) UpdateSchema(ctx context.Context, req *querypb.UpdateSche
 	defer node.updateDistributionModifyTS()
 
 	// check node healthy
-	if err := node.lifetime.Add(merr.IsHealthy); err != nil {
+	if err := node.addQueryReadiness(); err != nil {
 		return merr.Status(err), nil
 	}
 	defer node.lifetime.Done()
@@ -842,7 +847,7 @@ func (node *QueryNode) SearchSegments(ctx context.Context, req *querypb.SearchRe
 	resp := &internalpb.SearchResults{
 		ChannelsMvcc: channelsMvcc,
 	}
-	if err := node.lifetime.Add(merr.IsHealthy); err != nil {
+	if err := node.addQueryReadiness(); err != nil {
 		resp.Status = merr.Status(err)
 		return resp, nil
 	}
@@ -923,7 +928,7 @@ func (node *QueryNode) Search(ctx context.Context, req *querypb.SearchRequest) (
 
 	tr := timerecord.NewTimeRecorderWithTrace(ctx, "SearchRequest")
 
-	if err := node.lifetime.Add(merr.IsHealthy); err != nil {
+	if err := node.addQueryReadiness(); err != nil {
 		return &internalpb.SearchResults{
 			Status: merr.Status(err),
 		}, nil
@@ -996,7 +1001,7 @@ func (node *QueryNode) QuerySegments(ctx context.Context, req *querypb.QueryRequ
 		mlog.String("queryLabel", queryLabel),
 	)
 
-	if err := node.lifetime.Add(merr.IsHealthy); err != nil {
+	if err := node.addQueryReadiness(); err != nil {
 		resp.Status = merr.Status(err)
 		return resp, nil
 	}
@@ -1068,7 +1073,7 @@ func (node *QueryNode) Query(ctx context.Context, req *querypb.QueryRequest) (*i
 		mlog.Uint64("mvccTimestamp", req.GetReq().GetMvccTimestamp()),
 	)
 
-	if err := node.lifetime.Add(merr.IsHealthy); err != nil {
+	if err := node.addQueryReadiness(); err != nil {
 		return &internalpb.RetrieveResults{
 			Status: merr.Status(err),
 		}, nil
@@ -1126,7 +1131,7 @@ func (node *QueryNode) QueryStream(req *querypb.QueryRequest, srv querypb.QueryN
 		mlog.Uint64("mvccTimestamp", req.GetReq().GetMvccTimestamp()),
 	)
 
-	if err := node.lifetime.Add(merr.IsHealthy); err != nil {
+	if err := node.addQueryReadiness(); err != nil {
 		concurrentSrv.Send(&internalpb.RetrieveResults{Status: merr.Status(err)})
 		return nil
 	}
@@ -1191,7 +1196,7 @@ func (node *QueryNode) QueryStreamSegments(req *querypb.QueryRequest, srv queryp
 		}
 	}()
 
-	if err := node.lifetime.Add(merr.IsHealthy); err != nil {
+	if err := node.addQueryReadiness(); err != nil {
 		resp.Status = merr.Status(err)
 		concurrentSrv.Send(resp)
 		return nil
@@ -1895,7 +1900,7 @@ func (node *QueryNode) UpdateIndex(ctx context.Context, req *querypb.UpdateIndex
 
 func (node *QueryNode) GetHighlight(ctx context.Context, req *querypb.GetHighlightRequest) (*querypb.GetHighlightResponse, error) {
 	// check node healthy
-	if err := node.lifetime.Add(merr.IsHealthy); err != nil {
+	if err := node.addQueryReadiness(); err != nil {
 		return &querypb.GetHighlightResponse{
 			Status: merr.Status(err),
 		}, nil
@@ -2005,7 +2010,7 @@ func queryNodeReadTaskFilter(taskType string) (scheduler.TaskFilter, error) {
 
 func (node *QueryNode) ComputePhraseMatchSlop(ctx context.Context, req *querypb.ComputePhraseMatchSlopRequest) (*querypb.ComputePhraseMatchSlopResponse, error) {
 	// check node healthy
-	if err := node.lifetime.Add(merr.IsHealthy); err != nil {
+	if err := node.addQueryReadiness(); err != nil {
 		return &querypb.ComputePhraseMatchSlopResponse{
 			Status: merr.Status(err),
 		}, nil
@@ -2044,4 +2049,17 @@ func (node *QueryNode) computePhraseMatchSlopByParams(req *querypb.ComputePhrase
 		IsMatch: isMatches,
 		Slops:   slops,
 	}, nil
+}
+
+// addQueryReadiness acquires a lifetime reference on success.
+// Release operations bypass this check so unhealthy memory can be reclaimed.
+func (node *QueryNode) addQueryReadiness() error {
+	if err := node.lifetime.Add(merr.IsHealthy); err != nil {
+		return err
+	}
+	if err := initcore.CheckMmapHealth(); err != nil {
+		node.lifetime.Done()
+		return err
+	}
+	return nil
 }

@@ -16,6 +16,7 @@
 
 #include "index/IndexLoadUtils.h"
 #include "index/IndexFactory.h"
+#include "index/IndexResourceUsage.h"
 
 #include "folly/coro/WithCancellation.h"
 #include "folly/coro/BlockingWait.h"
@@ -210,24 +211,6 @@ SortLegacyAuxBytes(int64_t num_rows) {
         return std::numeric_limits<uint64_t>::max();
     }
     return rows * sizeof(int32_t) + BitsetBytes(num_rows);
-}
-
-uint64_t
-IdMapMmapDiskCost(const Config& config, int64_t num_rows) {
-    if (num_rows <= 0) {
-        return 0;
-    }
-
-    const auto enable_mmap_o2i =
-        GetValueFromConfig<bool>(config, ENABLE_MMAP_O2I_MAP).value_or(false);
-    const auto enable_mmap_i2o =
-        GetValueFromConfig<bool>(config, ENABLE_MMAP_I2O_MAP).value_or(false);
-    if (!enable_mmap_o2i && !enable_mmap_i2o) {
-        return 0;
-    }
-
-    return milvus::SaturatingMultiply(static_cast<uint64_t>(num_rows),
-                                      uint64_t{sizeof(int32_t)});
 }
 
 uint64_t

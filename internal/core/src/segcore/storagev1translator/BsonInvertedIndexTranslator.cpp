@@ -14,6 +14,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "storage/MmapManager.h"
+#include "storage/MmapResourceUsage.h"
 #include "segcore/storagev1translator/BsonInvertedIndexTranslator.h"
 
 #include <algorithm>
@@ -42,7 +44,7 @@ BsonInvertedIndexTranslator::BsonInvertedIndexTranslator(
       key_(fmt::format("seg_{}_json_stats_shared_field_{}",
                        load_info_.segment_id,
                        load_info_.field_id)),
-      meta_(load_info_.enable_mmap ? milvus::cachinglayer::StorageType::DISK
+      meta_(load_info_.enable_mmap ? milvus::storage::MmapStorageType()
                                    : milvus::cachinglayer::StorageType::MEMORY,
             milvus::cachinglayer::CellIdMappingMode::ALWAYS_ZERO,
             milvus::segcore::getCellDataType(/* is_vector */ false,
@@ -53,6 +55,8 @@ BsonInvertedIndexTranslator::BsonInvertedIndexTranslator(
             /* support_eviction */ true,
             std::nullopt,
             milvus::segcore::MetricAttributionFromShard(load_info_.shard)) {
+    meta_.publication_gate =
+        storage::MmapManager::GetInstance().GetPublicationGate();
 }
 
 size_t
@@ -72,7 +76,10 @@ BsonInvertedIndexTranslator::estimated_byte_size_of_cell(
     // ignore the cid checking, because there is only one cell
     if (load_info_.enable_mmap) {
         // loaded: on disk; overhead: temp memory for download buffer
-        return {{0, load_info_.index_size}, {load_info_.index_size, 0}};
+        return {{0,
+                 storage::UsesDaxMmap() ? 0 : load_info_.index_size,
+                 storage::UsesDaxMmap() ? load_info_.index_size : 0},
+                {load_info_.index_size, 0}};
     } else {
         // loaded: in memory; overhead: temp disk for local file before loading
         return {{load_info_.index_size, 0}, {0, load_info_.index_size}};
@@ -123,14 +130,16 @@ BsonInvertedIndexTranslator::get_cells(
                          load_info_.enable_mmap);
     }
 
-    LOG_INFO("load bson inverted index success for field:{} of segment:{}",
-             load_info_.field_id,
-             load_info_.segment_id);
-
     std::vector<std::pair<milvus::cachinglayer::cid_t,
                           std::unique_ptr<milvus::index::BsonInvertedIndex>>>
         result;
     result.emplace_back(std::make_pair(0, std::move(index)));
+    storage::MmapManager::GetInstance().CheckHealthy();
+
+    LOG_INFO("load bson inverted index success for field:{} of segment:{}",
+             load_info_.field_id,
+             load_info_.segment_id);
+
     return result;
 }
 

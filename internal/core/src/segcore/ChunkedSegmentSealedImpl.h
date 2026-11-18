@@ -1554,6 +1554,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     void
     NormalizePublishedState(PublishedSegmentState& state) const;
 
+    enum class PublicationKind { Install, Retire };
+
     enum class PublishMode {
         Drain,
         FailFast,
@@ -1677,22 +1679,26 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
 
     void
     PublishState(PublishLease& publish_lease,
-                 const std::shared_ptr<const PublishedSegmentState>& state);
+                 const std::shared_ptr<const PublishedSegmentState>& state,
+                 PublicationKind kind = PublicationKind::Install);
 
     void
     PublishState(PublishLease& publish_lease,
-                 std::shared_ptr<PublishedSegmentState> state);
+                 std::shared_ptr<PublishedSegmentState> state,
+                 PublicationKind kind = PublicationKind::Install);
 
     void
     PublishStateOnline(
         const std::shared_ptr<const PublishedSegmentState>& state,
         milvus::OpContext* op_ctx = nullptr,
-        PublishMode publish_mode = PublishMode::Drain);
+        PublishMode publish_mode = PublishMode::Drain,
+        PublicationKind kind = PublicationKind::Install);
 
     void
     PublishStateOnline(std::shared_ptr<PublishedSegmentState> state,
                        milvus::OpContext* op_ctx = nullptr,
-                       PublishMode publish_mode = PublishMode::Drain);
+                       PublishMode publish_mode = PublishMode::Drain,
+                       PublicationKind kind = PublicationKind::Install);
 
     std::shared_ptr<cachinglayer::CacheSlot<index::JsonKeyStats>>
     BuildJsonKeyStatsIndex(
@@ -1714,13 +1720,15 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
 
     template <typename Mutator>
     void
-    MutatePublishedStateLocked(Mutator&& mutator,
-                               milvus::OpContext* op_ctx = nullptr) {
+    MutatePublishedStateLocked(
+        Mutator&& mutator,
+        milvus::OpContext* op_ctx = nullptr,
+        PublicationKind kind = PublicationKind::Install) {
         const auto current = CapturePublishedState();
         auto next = ClonePublishedState(current);
         mutator(*next);
         NormalizePublishedState(*next);
-        PublishStateOnline(std::move(next), op_ctx);
+        PublishStateOnline(std::move(next), op_ctx, PublishMode::Drain, kind);
     }
 
     static bool
@@ -2214,6 +2222,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     // capture a single consistent snapshot per call. Published snapshots are
     // immutable; writers clone, mutate, normalize, then atomic_store a fully
     // built next state.
+    friend class DaxSegmentPublicationTestPeer;
+    std::shared_ptr<cachinglayer::PublicationGate> publication_gate_;
     std::shared_ptr<const PublishedSegmentState> published_state_;
 
     // Serializes all published_state_ writers so reopen/load/runtime-marker

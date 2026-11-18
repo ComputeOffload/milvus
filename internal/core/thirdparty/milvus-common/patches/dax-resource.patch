@@ -1,0 +1,495 @@
+--- a/include/cachinglayer/Utils.h
++++ b/include/cachinglayer/Utils.h
+@@ -76,31 +76,35 @@
+ struct ResourceUsage {
+     int64_t memory_bytes{0};
+     int64_t file_bytes{0};
++    int64_t dax_bytes{0};
+ 
+     ResourceUsage() noexcept = default;
+-    ResourceUsage(int64_t mem, int64_t file) noexcept : memory_bytes(mem), file_bytes(file) {
++    ResourceUsage(int64_t mem, int64_t file, int64_t dax = 0) noexcept
++        : memory_bytes(mem), file_bytes(file), dax_bytes(dax) {
+     }
+ 
+     ResourceUsage
+     operator+(const ResourceUsage& rhs) const {
+-        return {memory_bytes + rhs.memory_bytes, file_bytes + rhs.file_bytes};
++        return {memory_bytes + rhs.memory_bytes, file_bytes + rhs.file_bytes, dax_bytes + rhs.dax_bytes};
+     }
+ 
+     void
+     operator+=(const ResourceUsage& rhs) {
+         memory_bytes += rhs.memory_bytes;
+         file_bytes += rhs.file_bytes;
++        dax_bytes += rhs.dax_bytes;
+     }
+ 
+     ResourceUsage
+     operator-(const ResourceUsage& rhs) const {
+-        return {memory_bytes - rhs.memory_bytes, file_bytes - rhs.file_bytes};
++        return {memory_bytes - rhs.memory_bytes, file_bytes - rhs.file_bytes, dax_bytes - rhs.dax_bytes};
+     }
+ 
+     ResourceUsage
+     operator*(double factor) const {
+         return {static_cast<int64_t>(std::round(memory_bytes * factor)),
+-                static_cast<int64_t>(std::round(file_bytes * factor))};
++                static_cast<int64_t>(std::round(file_bytes * factor)),
++                static_cast<int64_t>(std::round(dax_bytes * factor))};
+     }
+ 
+     friend ResourceUsage
+@@ -112,11 +116,12 @@
+     operator-=(const ResourceUsage& rhs) {
+         memory_bytes -= rhs.memory_bytes;
+         file_bytes -= rhs.file_bytes;
++        dax_bytes -= rhs.dax_bytes;
+     }
+ 
+     bool
+     operator==(const ResourceUsage& rhs) const {
+-        return memory_bytes == rhs.memory_bytes && file_bytes == rhs.file_bytes;
++        return memory_bytes == rhs.memory_bytes && file_bytes == rhs.file_bytes && dax_bytes == rhs.dax_bytes;
+     }
+ 
+     bool
+@@ -126,22 +131,22 @@
+ 
+     [[nodiscard]] bool
+     AnyGTZero() const {
+-        return memory_bytes > 0 || file_bytes > 0;
++        return memory_bytes > 0 || file_bytes > 0 || dax_bytes > 0;
+     }
+ 
+     [[nodiscard]] bool
+     AllGEZero() const {
+-        return memory_bytes >= 0 && file_bytes >= 0;
++        return memory_bytes >= 0 && file_bytes >= 0 && dax_bytes >= 0;
+     }
+ 
+     [[nodiscard]] bool
+     CanHold(const ResourceUsage& rhs) const {
+-        return memory_bytes >= rhs.memory_bytes && file_bytes >= rhs.file_bytes;
++        return memory_bytes >= rhs.memory_bytes && file_bytes >= rhs.file_bytes && dax_bytes >= rhs.dax_bytes;
+     }
+ 
+     [[nodiscard]] StorageType
+     storage_type() const {
+-        if (memory_bytes > 0 && file_bytes > 0) {
++        if (dax_bytes > 0 || (memory_bytes > 0 && file_bytes > 0)) {
+             return StorageType::MIXED;
+         }
+         return memory_bytes > 0 ? StorageType::MEMORY : StorageType::DISK;
+@@ -149,7 +154,7 @@
+ 
+     [[nodiscard]] std::string
+     ToString() const {
+-        if (memory_bytes == 0 && file_bytes == 0) {
++        if (memory_bytes == 0 && file_bytes == 0 && dax_bytes == 0) {
+             return "EMPTY";
+         }
+ 
+@@ -172,8 +177,15 @@
+             }
+             result += fmt::format("disk -{}", FormatBytes(-file_bytes));
+         }
++        if (dax_bytes != 0) {
++            if (!result.empty()) result += ", ";
++            result += fmt::format("dax {}", FormatBytes(dax_bytes));
++        }
+         return result;
+     }
++
++    // DAX capacity is reserved by the device allocator.
++    ResourceUsage HostAndFile() const { return {memory_bytes, file_bytes}; }
+ };
+ 
+ inline std::ostream&
+--- a/src/cachinglayer/lrucache/DList.cpp
++++ b/src/cachinglayer/lrucache/DList.cpp
+@@ -47,6 +47,7 @@
+     if (config == nullptr || !config->file.has_value()) {
+         local.file_bytes += overhead.file_bytes;
+     }
++    local.dax_bytes += overhead.dax_bytes;
+     return local;
+ }
+ 
+@@ -133,7 +134,7 @@
+ 
+     const auto minimum_required_size =
+         RequestLocalLoading(loaded, overhead, config) * eviction_config_.loading_resource_factor;
+-    if (!max_resource_limit_.load().CanHold(minimum_required_size)) {
++    if (!max_resource_limit_.load().CanHold(minimum_required_size.HostAndFile())) {
+         LOG_ERROR(
+             "[MCL] Failed to reserve Group-aware loading resource because the minimum requirement={} "
+             "exceeds capacity={}",
+@@ -217,7 +218,7 @@
+     // to avoid a race window where resources could be released and notified between
+     // a failed reserve and the enqueue.
+     std::unique_lock<std::mutex> lock(list_mtx_);
+-    if (!max_resource_limit_.load().CanHold(size)) {
++    if (!max_resource_limit_.load().CanHold(size.HostAndFile())) {
+         LOG_ERROR("[MCL] Failed to reserve size={} as it exceeds max_memory_={}.", size.ToString(),
+                   max_resource_limit_.load().ToString());
+         return folly::makeSemiFuture(false);
+@@ -401,7 +402,7 @@
+     const auto scaled = RequestLocalLoading(loaded, overhead, config) * eviction_config_.loading_resource_factor +
+                         delta.scaled_group_delta;
+ 
+-    if (!max_resource_limit_.load().CanHold(scaled)) {
++    if (!max_resource_limit_.load().CanHold(scaled.HostAndFile())) {
+         rollback();
+         return {.result = LoadingResourceReservationResult{}, .required_size = scaled};
+     }
+@@ -425,7 +426,7 @@
+     auto required_resources = using_resources + size;
+ 
+     // Combined logical and physical memory limit check
+-    bool logical_limit_exceeded = !max_resource_limit_.load().CanHold(required_resources);
++    bool logical_limit_exceeded = !max_resource_limit_.load().CanHold(required_resources.HostAndFile());
+     auto physical_eviction_needed = checkPhysicalMemoryLimit(size);
+ 
+     // If either limit is exceeded, attempt unified eviction
+@@ -437,8 +438,8 @@
+ 
+         if (logical_limit_exceeded) {
+             // Calculate logical eviction requirements
+-            eviction_target = required_resources - low_watermark_;
+-            min_eviction = required_resources - max_resource_limit_.load();
++            eviction_target = required_resources.HostAndFile() - low_watermark_;
++            min_eviction = required_resources.HostAndFile() - max_resource_limit_.load();
+ 
+             // Ensure non-negative values
+             if (eviction_target.memory_bytes < 0) {
+@@ -478,7 +479,7 @@
+         using_resources -= evicted_size;
+         // logical limit is accurate, thus we can guarantee after one successful eviction, logical limit is satisfied.
+         required_resources = using_resources + size;
+-        logical_limit_exceeded = !max_resource_limit_.load().CanHold(required_resources);
++        logical_limit_exceeded = !max_resource_limit_.load().CanHold(required_resources.HostAndFile());
+ 
+         if (!physical_eviction_needed.AnyGTZero()) {
+             // we only need to evict for logical limit and we have succeeded.
+@@ -592,7 +593,7 @@
+                 const bool evict_expired_items) {
+     // Fast path: check if we have enough evictable resources
+     auto current_evictable = evictable_size_.load();
+-    if (!current_evictable.CanHold(min_eviction)) {
++    if (!current_evictable.CanHold(min_eviction.HostAndFile())) {
+         LOG_INFO(
+             "[MCL] evictable_size {} cannot satisfy min_eviction {}, giving up "
+             "eviction without traversing list. Current usage: {}",
+@@ -658,7 +659,7 @@
+         // Check if we should stop traversing:
+         // Stop if we've collected enough eviction size,
+         // and either we are not evicting expired items or the current node is expired.
+-        if (size_to_evict.CanHold(expected_eviction) && (!evict_expired_items || current_node_time >= time_threshold)) {
++        if (size_to_evict.CanHold(expected_eviction.HostAndFile()) && (!evict_expired_items || current_node_time >= time_threshold)) {
+             break;
+         }
+     }
+@@ -672,8 +673,8 @@
+         }
+         return ResourceUsage{0, 0};
+     }
+-    if (!size_to_evict.CanHold(expected_eviction)) {
+-        if (!size_to_evict.CanHold(min_eviction)) {
++    if (!size_to_evict.CanHold(expected_eviction.HostAndFile())) {
++        if (!size_to_evict.CanHold(min_eviction.HostAndFile())) {
+             LOG_ERROR(
+                 "[MCL] Cannot evict even min_eviction {}, max possible "
+                 "eviction {}, giving up eviction. Current usage: {}. This "
+@@ -732,9 +733,9 @@
+     {
+         std::unique_lock<std::mutex> list_lock(list_mtx_);
+         auto using_resources = total_loaded_size_.load() + total_loading_size_.load();
+-        if (!new_limit.CanHold(using_resources)) {
++        if (!new_limit.CanHold(using_resources.HostAndFile())) {
+             // positive means amount owed
+-            auto deficit = using_resources - new_limit;
++            auto deficit = using_resources.HostAndFile() - new_limit;
+             // deficit is the hard limit of eviction, if we cannot evict deficit, we give
+             // up the limit change.
+             if (!tryEvict(deficit, deficit).AnyGTZero()) {
+@@ -1077,7 +1078,7 @@
+                                           request_ptr_ref->loadingOverheadConfig()) *
+                           eviction_config_.loading_resource_factor
+                     : required_size;
+-            if (!max_resource_limit_.load().CanHold(minimum_required_size)) {
++            if (!max_resource_limit_.load().CanHold(minimum_required_size.HostAndFile())) {
+                 auto request = std::move(request_ptr_ref);
+                 if (waiting_requests_map_.erase(request->request_id) > 0) {
+                     LOG_WARN(
+@@ -1158,7 +1159,7 @@
+ 
+     auto used = ResourceUsage{sys_mem.used_bytes, sys_disk.used_bytes};
+     auto current_loading = total_loading_size_.load();
+-    auto projected_usage = current_loading + size + used;
++    auto projected_usage = (current_loading + size).HostAndFile() + used;
+ 
+     auto limit = ResourceUsage{
+         static_cast<int64_t>(sys_mem.total_bytes * eviction_config_.overloaded_memory_threshold_percentage),
+--- a/include/cachinglayer/CacheSlot.h
++++ b/include/cachinglayer/CacheSlot.h
+@@ -69,7 +69,8 @@
+           storage_usage_tracking_enabled_(storage_usage_tracking_enabled),
+           loading_timeout_(loading_timeout),
+           warmup_loading_timeout_(warmup_loading_timeout),
+-          loading_overhead_config_(translator_->meta()->loading_overhead_config) {
++          loading_overhead_config_(translator_->meta()->loading_overhead_config),
++          publication_gate_(translator_->meta()->publication_gate) {
+         if (const auto& metric_attribution = translator_->meta()->metric_attribution;
+             metric_attribution && !metric_attribution->shard.empty()) {
+             shard_disk_usage_metric_ = monitor::create_cache_shard_usage_metric_handle(
+@@ -514,6 +515,9 @@
+                 }
+                 start = std::chrono::steady_clock::now();
+                 auto results = translator_->get_cells(ctx, loading_cids);
++                if (ctx && ctx->cancellation_token.isCancellationRequested()) {
++                    ThrowInfo(ErrorCode::FollyCancel, "Operation cancelled before publishing cache cells");
++                }
+                 auto latency =
+                     std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
+                 for (auto& result : results) {
+@@ -696,33 +700,38 @@
+         // of cell 5 concurrently.
+         void
+         set_cell(std::unique_ptr<CellT> cell, bool requesting_thread) {
++            // Release rejected or duplicate owners only after leaving the publication gate.
++            auto size = cell->CellByteSize();
++            bool use_estimate = !size.AnyGTZero();
++            if constexpr (requires { cell->HasCellByteSize(); }) {
++                use_estimate = use_estimate && !cell->HasCellByteSize();
++            }
++            if (use_estimate) {
++                LOG_WARN("[MCL] CacheSlot Cell {} has zero size, use estimated size from translator", key());
++                size = slot_->translator_->estimated_byte_size_of_cell(cid_).first;
++            }
++            auto& memory_metric = monitor::cache_loaded_bytes(slot_->cell_data_type_, StorageType::MEMORY);
++            auto& disk_metric = monitor::cache_loaded_bytes(slot_->cell_data_type_, StorageType::DISK);
++            auto& count_metric = monitor::cache_cell_loaded_count(slot_->cell_data_type_, slot_->storage_type_);
++            const auto life_start = std::chrono::steady_clock::now();
+             mark_loaded(
+-                [this, cell = std::move(cell)]() mutable {
+-                    cell_ = std::move(cell);
+-                    loaded_size_ = cell_->CellByteSize();
+-                    if (!loaded_size_.AnyGTZero()) {
+-                        LOG_WARN(
+-                            "[MCL] CacheSlot Cell {} has zero size, use "
+-                            "estimated size from translator",
+-                            key());
+-                        loaded_size_ = slot_->translator_->estimated_byte_size_of_cell(cid_).first;
+-                    }
++                [&] {
++                    cell_.swap(cell);
++                    loaded_size_ = size;
+                     slot_->dlist_->ChargeLoadedResource(loaded_size_);
+-                    life_start_ = std::chrono::steady_clock::now();
+-                    monitor::cache_loaded_bytes(slot_->cell_data_type_, StorageType::MEMORY)
+-                        .Increment(loaded_size_.memory_bytes);
+-                    monitor::cache_loaded_bytes(slot_->cell_data_type_, StorageType::DISK)
+-                        .Increment(loaded_size_.file_bytes);
++                    life_start_ = life_start;
++                    memory_metric.Increment(loaded_size_.memory_bytes);
++                    disk_metric.Increment(loaded_size_.file_bytes);
+                     if (slot_->shard_disk_usage_metric_ != nullptr && loaded_size_.file_bytes > 0) {
+                         slot_->shard_disk_usage_metric_->Increment(loaded_size_.file_bytes);
+                     }
+                     if (slot_->shard_memory_usage_metric_ != nullptr && loaded_size_.memory_bytes > 0) {
+                         slot_->shard_memory_usage_metric_->Increment(loaded_size_.memory_bytes);
+                     }
+-                    monitor::cache_cell_loaded_count(slot_->cell_data_type_, slot_->storage_type_).Increment();
++                    count_metric.Increment();
+                 },
+-                requesting_thread);
+-            LOG_TRACE("[MCL] CacheSlot Cell loaded: key={}, size={}", key(), loaded_size_.ToString());
++                requesting_thread, slot_->publication_gate_.get());
++            LOG_TRACE("[MCL] CacheSlot Cell load result: key={}, size={}", key(), size.ToString());
+         }
+
+         void
+@@ -798,6 +807,7 @@
+     std::chrono::milliseconds warmup_loading_timeout_{0};
+     // Bind and Unbind must use the same runtime-unit metadata even if Meta is later modified.
+     std::optional<LoadingOverheadConfig> loading_overhead_config_;
++    const std::shared_ptr<PublicationGate> publication_gate_;
+     std::atomic<bool> warmup_called_{false};
+     std::atomic<bool> skip_pin_{false};
+ };
+--- /dev/null
++++ b/include/cachinglayer/PublicationGate.h
+@@ -0,0 +1,97 @@
++// Copyright (C) 2019-2025 Zilliz. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance
++// with the License. You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software distributed under the License
++// is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
++// or implied. See the License for the specific language governing permissions and limitations under the License
++#pragma once
++
++#include <atomic>
++#include <cassert>
++#include <condition_variable>
++#include <exception>
++#include <mutex>
++#include <shared_mutex>
++#include <utility>
++
++namespace milvus::cachinglayer {
++
++// Close drains active publications and permanently rejects new ones.
++// The gate must outlive its guards.
++class PublicationGate {
++ public:
++    using Guard = std::shared_lock<std::shared_mutex>;
++
++    // Leases may be released by another thread and must not outlive the gate.
++    class Lease {
++     public:
++        Lease() = default;
++        Lease(const Lease&) = delete;
++        Lease& operator=(const Lease&) = delete;
++        Lease(Lease&& other) noexcept
++            : gate_(std::exchange(other.gate_, nullptr)) {}
++        ~Lease() { unlock(); }
++        void unlock() noexcept {
++            if (auto* gate = std::exchange(gate_, nullptr)) {
++                std::lock_guard lock(gate->lease_mutex_);
++                if (--gate->leases_ == 0) {
++                    gate->leases_drained_.notify_all();
++                }
++            }
++        }
++     private:
++        friend class PublicationGate;
++        explicit Lease(const PublicationGate* gate) : gate_(gate) {}
++        const PublicationGate* gate_ = nullptr;
++    };
++
++    [[nodiscard]] Lease
++    AcquireLease() const {
++        std::lock_guard lock(lease_mutex_);
++        CheckOpen();
++        ++leases_;
++        return Lease(this);
++    }
++
++    [[nodiscard]] Guard
++    Lock() const {
++        CheckOpen();
++        Guard guard(mutex_);
++        CheckOpen();
++        return guard;
++    }
++
++    void
++    Close(std::exception_ptr error) {
++        assert(error != nullptr);
++        std::call_once(close_once_, [this, error = std::move(error)] {
++            // Stop new readers before draining the lock to avoid writer starvation.
++            error_ = error;
++            closing_.store(true, std::memory_order_release);
++            std::unique_lock lock(mutex_);
++            std::unique_lock leases_lock(lease_mutex_);
++            leases_drained_.wait(leases_lock, [this] { return leases_ == 0; });
++        });
++    }
++
++ private:
++    void
++    CheckOpen() const {
++        if (closing_.load(std::memory_order_acquire)) {
++            std::rethrow_exception(error_);
++        }
++    }
++
++    mutable std::mutex lease_mutex_;
++    mutable std::condition_variable leases_drained_;
++    mutable size_t leases_ = 0;
++    mutable std::shared_mutex mutex_;
++    std::once_flag close_once_;
++    std::atomic<bool> closing_{false};
++    std::exception_ptr error_;
++};
++}  // namespace milvus::cachinglayer
+--- a/include/cachinglayer/Translator.h
++++ b/include/cachinglayer/Translator.h
+@@ -18,6 +18,7 @@
+ #include <vector>
+
+ #include "cachinglayer/LoadingOverhead.h"
++#include "cachinglayer/PublicationGate.h"
+ #include "cachinglayer/Utils.h"
+ #include "common/OpContext.h"
+ #include "common/common_type_c.h"
+@@ -48,6 +49,7 @@
+     // If the config is not set, no capping is applied (existing behavior).
+     std::optional<LoadingOverheadConfig> loading_overhead_config;
+     std::optional<MetricAttribution> metric_attribution;
++    std::shared_ptr<PublicationGate> publication_gate;
+     explicit Meta(StorageType storage_type, CellIdMappingMode cell_id_mapping_mode, CellDataType cell_data_type,
+                   CacheWarmupPolicy cache_warmup_policy, bool support_eviction,
+                   std::optional<LoadingOverheadConfig> loading_overhead_config = std::nullopt,
+--- a/include/cachinglayer/lrucache/ListNode.h
++++ b/include/cachinglayer/lrucache/ListNode.h
+@@ -20,6 +20,7 @@
+ #include <memory>
+ #include <variant>
+
++#include "cachinglayer/PublicationGate.h"
+ #include "cachinglayer/Utils.h"
+ #include "common/EasyAssert.h"
+
+@@ -119,17 +120,23 @@
+
+     template <typename Fn>
+     void
+-    mark_loaded(Fn&& cb, bool requesting_thread) {
++    mark_loaded(Fn&& cb, bool requesting_thread, PublicationGate* publication_gate = nullptr) {
+         std::unique_ptr<folly::SharedPromise<folly::Unit>> promise = nullptr;
+         {
+             std::unique_lock<std::shared_mutex> lock(mtx_);
++            auto publish = [&] {
++                auto guard = publication_gate ? publication_gate->Lock() : PublicationGate::Guard{};
++                // Do not destroy owners or acquire allocator/list locks in cb.
++                // Device failure may hold the allocator lock while draining this gate.
++                cb();
++                state_ = State::LOADED;
++            };
+             if (requesting_thread) {
+                 switch (state_) {
+                     case State::LOADING: {
+                         // no need to touch() here: node is pinned thus not eligible for eviction.
+                         // we can delay touch() to when unpin() is called.
+-                        cb();
+-                        state_ = State::LOADED;
++                        publish();
+                         promise = std::move(load_promise_);
+                         break;
+                     }
+@@ -152,8 +159,7 @@
+                     case State::NOT_LOADED: {
+                         // Even though this thread did not request loading this cell, translator still
+                         // decided to download it because the adjacent cells are requested.
+-                        cb();
+-                        state_ = State::LOADED;
++                        publish();
+                         // memory of this cell is not reserved, touch() to track it.
+                         if (evictable_) {
+                             touch_to_dlist(true);
+@@ -163,8 +169,7 @@
+                     case State::LOADING: {
+                         // another thread has explicitly requested loading this cell, we did it first
+                         // thus we set up the state first.
+-                        cb();
+-                        state_ = State::LOADED;
++                        publish();
+                         // the node that marked LOADING has already reserved memory, do not double count.
+                         if (evictable_) {
+                             touch_to_dlist(false);

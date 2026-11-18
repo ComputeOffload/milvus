@@ -105,6 +105,7 @@ type QueryNode struct {
 
 	// call once
 	initOnce  sync.Once
+	initErr   error
 	startOnce sync.Once
 	stopOnce  sync.Once
 
@@ -329,7 +330,6 @@ func (node *QueryNode) registerMetricsRequest() {
 
 // Init function init historical and streaming module to manage segments
 func (node *QueryNode) Init() error {
-	var initError error
 	node.initOnce.Do(func() {
 		node.registerMetricsRequest()
 		// ctx := context.Background()
@@ -337,7 +337,7 @@ func (node *QueryNode) Init() error {
 		err := node.initSession()
 		if err != nil {
 			mlog.Error(node.ctx, "QueryNode init session failed", mlog.Err(err))
-			initError = err
+			node.initErr = err
 			return
 		}
 
@@ -350,7 +350,7 @@ func (node *QueryNode) Init() error {
 			// fatal only when auto index is on.
 			if hookInitIsFatal(err) {
 				mlog.Error(node.ctx, "QueryNode init hook failed", mlog.Err(err))
-				initError = err
+				node.initErr = err
 				return
 			}
 		}
@@ -359,7 +359,7 @@ func (node *QueryNode) Init() error {
 		// init analyzer options
 		if err := analyzer.InitOptions(); err != nil {
 			mlog.Error(node.ctx, "QueryNode init analyzer options failed", mlog.Err(err))
-			initError = err
+			node.initErr = err
 			return
 		}
 
@@ -367,7 +367,7 @@ func (node *QueryNode) Init() error {
 		localUsedSize, err := segcore.GetLocalUsedSize(localRootPath)
 		if err != nil {
 			mlog.Warn(node.ctx, "get local used size failed", mlog.Err(err))
-			initError = err
+			node.initErr = err
 			return
 		}
 		metrics.QueryNodeDiskUsedSize.WithLabelValues(fmt.Sprint(node.GetNodeID())).Set(float64(localUsedSize / 1024 / 1024))
@@ -375,7 +375,7 @@ func (node *QueryNode) Init() error {
 		node.chunkManager, err = node.factory.NewPersistentStorageChunkManager(node.ctx)
 		if err != nil {
 			mlog.Error(node.ctx, "QueryNode init vector storage failed", mlog.Err(err))
-			initError = err
+			node.initErr = err
 			return
 		}
 
@@ -422,7 +422,7 @@ func (node *QueryNode) Init() error {
 		err = initcore.InitQueryNode(node.ctx)
 		if err != nil {
 			mlog.Error(node.ctx, "QueryNode init segcore failed", mlog.Err(err))
-			initError = err
+			node.initErr = err
 			return
 		}
 		node.RegisterSegcoreConfigWatcher()
@@ -435,7 +435,7 @@ func (node *QueryNode) Init() error {
 		)
 	})
 
-	return initError
+	return node.initErr
 }
 
 // Start mainly start QueryNode's query service.

@@ -120,7 +120,8 @@ EvictFilePageCache(int fd) noexcept {
 
 class MmapFileRAII {
  public:
-    MmapFileRAII(const std::string& filepath) : file_path_(filepath) {
+    MmapFileRAII(const std::string& filepath, bool owns_file = true)
+        : file_path_(owns_file ? filepath : std::string()) {
     }
     ~MmapFileRAII() {
         if (!file_path_.empty()) {

@@ -14,6 +14,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "storage/MmapManager.h"
+#include "storage/MmapResourceUsage.h"
 #include "segcore/storagev1translator/TextMatchIndexTranslator.h"
 
 #include <algorithm>
@@ -59,7 +61,7 @@ TextMatchIndexTranslator::TextMatchIndexTranslator(
       config_(std::move(config)),
       key_(fmt::format(
           "seg_{}_textindex_{}", load_info_.segment_id, load_info_.field_id)),
-      meta_(load_info_.enable_mmap ? milvus::cachinglayer::StorageType::DISK
+      meta_(load_info_.enable_mmap ? milvus::storage::MmapStorageType()
                                    : milvus::cachinglayer::StorageType::MEMORY,
             milvus::cachinglayer::CellIdMappingMode::ALWAYS_ZERO,
             milvus::segcore::getCellDataType(/* is_vector */ false,
@@ -70,6 +72,8 @@ TextMatchIndexTranslator::TextMatchIndexTranslator(
             /* support_eviction */ true,
             std::nullopt,
             milvus::segcore::MetricAttributionFromShard(load_info_.shard)) {
+    meta_.publication_gate =
+        storage::MmapManager::GetInstance().GetPublicationGate();
     const auto files = index::GetValueFromConfig<std::vector<std::string>>(
         config_, index::INDEX_FILES);
     if (files && files->size() == 1 && files->front().ends_with(".v3")) {
@@ -106,16 +110,23 @@ std::pair<milvus::cachinglayer::ResourceUsage,
           milvus::cachinglayer::ResourceUsage>
 TextMatchIndexTranslator::estimated_byte_size_of_cell(
     milvus::cachinglayer::cid_t) const {
+    const bool dax = load_info_.enable_mmap && storage::UsesDaxMmap();
     if (packed_load_resource_request_) {
         const auto& request = *packed_load_resource_request_;
-        return {{request.final_memory_cost, request.final_disk_cost},
+        return {{request.final_memory_cost,
+                 dax ? 0 : request.final_disk_cost,
+                 load_info_.enable_mmap && storage::UsesDaxMmap()
+                     ? request.final_disk_cost
+                     : 0},
                 {request.max_memory_cost - request.final_memory_cost,
-                 request.max_disk_cost - request.final_disk_cost}};
+                 dax ? 0 : request.max_disk_cost - request.final_disk_cost}};
     }
     // ignore the cid checking, because there is only one cell
     auto bitmap_bytes = EstimateValidityBitmapBytes(load_info_.num_rows);
     if (load_info_.enable_mmap) {
-        return {{bitmap_bytes, load_info_.index_size},
+        return {{bitmap_bytes,
+                 dax ? 0 : load_info_.index_size,
+                 storage::UsesDaxMmap() ? load_info_.index_size : 0},
                 {load_info_.index_size, 0}};
     } else {
         // The reason the maximum disk usage is not zero is that the text match index
@@ -150,6 +161,9 @@ TextMatchIndexTranslator::get_cells(
 
     auto index =
         std::make_unique<milvus::index::TextMatchIndex>(file_manager_context_);
+    const auto estimated_usage = estimated_byte_size_of_cell(0).first;
+    index->SetLoadResourceUsage(
+        estimated_usage, estimated_usage.file_bytes + estimated_usage.dax_bytes);
 
     {
         milvus::ScopedTimer timer(
@@ -166,13 +180,11 @@ TextMatchIndexTranslator::get_cells(
     CheckCancellation(
         ctx, load_info_.segment_id, "TextMatchIndexTranslator::get_cells()");
 
-    LOG_INFO("load text match index success for field:{} of segment:{}",
-             load_info_.field_id,
-             load_info_.segment_id);
-
     if (load_info_.enable_mmap) {
         auto bitmap_bytes = index->ValidityBitmapByteSize();
-        index->SetCellSize({bitmap_bytes, index->ByteSize() - bitmap_bytes});
+        auto usage = storage::MmapPayloadUsage(index->ByteSize() - bitmap_bytes);
+        usage.memory_bytes = bitmap_bytes;
+        index->SetCellSize(usage);
     } else {
         index->SetCellSize({index->ByteSize(), 0});
     }
@@ -181,6 +193,12 @@ TextMatchIndexTranslator::get_cells(
                           std::unique_ptr<milvus::index::TextMatchIndex>>>
         result;
     result.emplace_back(std::make_pair(0, std::move(index)));
+    storage::MmapManager::GetInstance().CheckHealthy();
+
+    LOG_INFO("load text match index success for field:{} of segment:{}",
+             load_info_.field_id,
+             load_info_.segment_id);
+
     return result;
 }
 

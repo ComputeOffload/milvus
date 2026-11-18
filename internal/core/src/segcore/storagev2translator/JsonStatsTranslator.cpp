@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "storage/MmapManager.h"
 #include "segcore/storagev2translator/JsonStatsTranslator.h"
 
 #include <utility>
@@ -79,6 +80,8 @@ JsonStatsTranslator::JsonStatsTranslator(
             /* support_eviction */ false,
             std::nullopt,
             milvus::segcore::MetricAttributionFromShard(load_info_.shard)) {
+    meta_.publication_gate =
+        storage::MmapManager::GetInstance().GetPublicationGate();
 }
 
 size_t
@@ -171,13 +174,16 @@ JsonStatsTranslator::get_cells(
 
     CheckCancellation(
         ctx, load_info_.segment_id, "JsonStatsTranslator::get_cells()");
-    LOG_INFO("initialize json stats success for field:{} of segment:{}",
-             info_proto_->fieldid(),
-             load_info_.segment_id);
 
     std::vector<std::pair<cid_t, std::unique_ptr<milvus::index::JsonKeyStats>>>
         result;
     result.emplace_back(0, std::move(stats));
+    storage::MmapManager::GetInstance().CheckHealthy();
+
+    LOG_INFO("initialize json stats success for field:{} of segment:{}",
+             info_proto_->fieldid(),
+             load_info_.segment_id);
+
     return result;
 }
 

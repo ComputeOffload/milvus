@@ -44,6 +44,17 @@ SetArrowFileSystemChunkManagerEnabled(bool enable);
 CStatus
 InitMmapManager(CMmapConfig c_mmap_config);
 
+CStatus
+CheckMmapHealth();
+
+// Leases may be released on another OS thread and must not outlive the gate.
+// Do not call segcore, probe health, or allocate/free DAX memory while held.
+CStatus
+AcquireMmapPublication(void** lease);
+
+void
+ReleaseMmapPublication(void* lease);
+
 void
 CleanRemoteChunkManagerSingleton();
 
