@@ -31,6 +31,25 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 )
 
+func TestQueryNodeMmapBackendSettings(t *testing.T) {
+	params := &ComponentParam{}
+	params.Init(NewBaseTable(SkipRemote(true), SkipEnv(true)))
+	cfg := &params.QueryNodeCfg
+	require.Equal(t, "file", cfg.MmapBackend.GetValue())
+	require.Empty(t, cfg.MmapDaxPath.GetValue())
+	before := []string{cfg.MmapVectorField.GetValue(), cfg.MmapScalarField.GetValue(), cfg.MmapVectorIndex.GetValue(), cfg.MmapScalarIndex.GetValue(), cfg.GrowingMmapEnabled.GetValue(), cfg.MmapJSONStats.GetValue()}
+	require.NoError(t, params.Save(cfg.MmapBackend.Key, "dax"))
+	require.NoError(t, params.Save(cfg.MmapDaxPath.Key, "/dev/dax1.0"))
+	require.Equal(t, "dax", cfg.MmapBackend.GetValue())
+	require.Equal(t, "/dev/dax1.0", cfg.MmapDaxPath.GetValue())
+	require.Equal(t, before, []string{cfg.MmapVectorField.GetValue(), cfg.MmapScalarField.GetValue(), cfg.MmapVectorIndex.GetValue(), cfg.MmapScalarIndex.GetValue(), cfg.GrowingMmapEnabled.GetValue(), cfg.MmapJSONStats.GetValue()})
+	for _, name := range []string{"MmapBackend", "MmapDaxPath"} {
+		field, ok := reflect.TypeOf(cfg).Elem().FieldByName(name)
+		require.True(t, ok)
+		require.Equal(t, "false", field.Tag.Get("refreshable"))
+	}
+}
+
 func TestQueryNodeStrictGroupSettings(t *testing.T) {
 	params := &ComponentParam{}
 	params.Init(NewBaseTable(SkipRemote(true)))

@@ -25,6 +25,7 @@
 #include <chrono>
 #include <cstdint>
 #include <future>
+#include <filesystem>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -70,6 +71,8 @@
 #include "storage/FileManager.h"
 #include "storage/InsertData.h"
 #include "storage/LocalFileIOPool.h"
+#include "storage/MmapResourceUsage.h"
+#include "storage/MmapManager.h"
 #include "storage/PayloadReader.h"
 #include "storage/ThreadPools.h"
 #include "storage/Types.h"
@@ -1778,6 +1781,47 @@ class JsonKeyStatsUploadLoadTest : public ::testing::Test {
     std::vector<std::string> index_files_;
     milvus_storage::ArrowFileSystemPtr fs_;
 };
+
+TEST_F(JsonKeyStatsUploadLoadTest, MetadataAndSharedIndexBackendParity) {
+    InitContext();
+    std::vector<std::string> rows_json;
+    for (int i = 0; i < 10; ++i)
+        rows_json.push_back(i == 0 ? R"({"id": 0, "array": [1, 2]})"
+                                   : fmt::format(R"({{"id": {}}})", i));
+    PrepareData(rows_json);
+    BuildAndUpload();
+    auto files = [&] {
+        std::set<std::string> paths;
+        for (const auto& entry :
+             std::filesystem::recursive_directory_iterator(TestLocalPath)) {
+            if (entry.is_regular_file())
+                paths.insert(entry.path().string());
+        }
+        return paths;
+    };
+    const auto before = files();
+    for (const auto* warmup : {"sync", "disable"}) {
+        SCOPED_TRACE(warmup);
+        Load(warmup);
+        VerifyBasicOperations();
+        VerifyPathInShredding("/id");
+        VerifyJsonType("/id_INT64", JSONType::INT64);
+        std::set<uint32_t> rows;
+        {
+            PinWrapper<BsonInvertedIndex*> pin{nullptr};
+            load_index_->ExecuteForSharedData(
+                nullptr, pin, "/array", [&](BsonView, uint32_t row, uint32_t) {
+                    rows.insert(row);
+                });
+        }
+        EXPECT_EQ(rows, (std::set<uint32_t>{0}));
+        if (storage::UsesDaxMmap())
+            EXPECT_EQ(files(), before);
+        else
+            EXPECT_NE(files(), before);
+        load_index_.reset();
+    }
+}
 
 class JsonKeyStatsAsyncLoadTest
     : public JsonKeyStatsUploadLoadTest,

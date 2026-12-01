@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "storage/MmapResourceUsage.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -386,7 +387,7 @@ TEST_P(ManifestGroupTranslatorTest, TestScalarColumnGroup) {
     EXPECT_GE(
         *translator->meta()->loading_overhead_config->memory->max_runtime_unit,
         FieldDataLoadBatchTargetBytes());
-    if (use_mmap) {
+    if (use_mmap && !storage::UsesDaxMmap()) {
         ASSERT_TRUE(
             translator->meta()->loading_overhead_config->file.has_value());
         EXPECT_EQ(translator->meta()->loading_overhead_config->file->group,
@@ -434,8 +435,8 @@ TEST_P(ManifestGroupTranslatorTest, TestScalarColumnGroup) {
     for (size_t i = 0; i < num_cells; ++i) {
         auto [loading, storage] = translator->estimated_byte_size_of_cell(i);
         if (use_mmap) {
-            EXPECT_GT(loading.file_bytes, 0) << "cid=" << i;
-            EXPECT_GT(storage.file_bytes, 0) << "cid=" << i;
+            EXPECT_GT(storage::UsesDaxMmap() ? loading.dax_bytes : loading.file_bytes, 0) << "cid=" << i;
+            EXPECT_EQ(storage.file_bytes == 0, storage::UsesDaxMmap()) << "cid=" << i;
         } else {
             EXPECT_GT(loading.memory_bytes, 0) << "cid=" << i;
             EXPECT_GT(storage.memory_bytes, 0) << "cid=" << i;
@@ -479,7 +480,7 @@ TEST_P(ManifestGroupTranslatorTest, TestScalarColumnGroup) {
                 mmap_file_count++;
             }
         }
-        EXPECT_EQ(mmap_file_count, saved_num_cells);
+        EXPECT_EQ(mmap_file_count, storage::UsesDaxMmap() ? 0 : saved_num_cells);
     }
 }
 
@@ -509,7 +510,7 @@ TEST_P(ManifestGroupTranslatorTest, TestVectorColumnGroup) {
     for (size_t i = 0; i < num_cells; ++i) {
         auto [loading, storage] = translator->estimated_byte_size_of_cell(i);
         if (use_mmap) {
-            EXPECT_GT(loading.file_bytes, 0) << "cid=" << i;
+            EXPECT_GT(storage::UsesDaxMmap() ? loading.dax_bytes : loading.file_bytes, 0) << "cid=" << i;
         } else {
             EXPECT_GT(loading.memory_bytes, 0) << "cid=" << i;
         }
@@ -544,7 +545,7 @@ TEST_P(ManifestGroupTranslatorTest, TestVectorColumnGroup) {
                 mmap_file_count++;
             }
         }
-        EXPECT_EQ(mmap_file_count, saved_num_cells);
+        EXPECT_EQ(mmap_file_count, storage::UsesDaxMmap() ? 0 : saved_num_cells);
     }
 }
 
@@ -1251,7 +1252,7 @@ TEST_P(ManifestGroupTranslatorTest, TestAsyncLoadParity) {
     EXPECT_EQ(
         async_translator->meta()->loading_overhead_config->memory->group,
         storage::LoadMemoryOverheadController::GetInstance().GetOrCreate());
-    if (use_mmap) {
+    if (use_mmap && !storage::UsesDaxMmap()) {
         EXPECT_EQ(
             sync_translator->meta()->loading_overhead_config->file->group,
             async_translator->meta()->loading_overhead_config->file->group);
@@ -1268,7 +1269,7 @@ TEST_P(ManifestGroupTranslatorTest, TestAsyncLoadParity) {
     auto mmap_files_before_sync = count_mmap_files();
     auto sync_cells = sync_translator->get_cells(nullptr, cids);
     auto mmap_files_before_async = count_mmap_files();
-    if (use_mmap) {
+    if (use_mmap && !storage::UsesDaxMmap()) {
         EXPECT_GT(mmap_files_before_async, mmap_files_before_sync);
     } else {
         EXPECT_EQ(mmap_files_before_async, mmap_files_before_sync);
@@ -1276,7 +1277,7 @@ TEST_P(ManifestGroupTranslatorTest, TestAsyncLoadParity) {
     storage::LocalFileIOPool::GetInstance().Configure(1);
     auto async_cells = async_translator->get_cells(nullptr, cids);
     auto mmap_files_after_async = count_mmap_files();
-    if (use_mmap) {
+    if (use_mmap && !storage::UsesDaxMmap()) {
         EXPECT_GT(mmap_files_after_async, mmap_files_before_async);
     } else {
         EXPECT_EQ(mmap_files_after_async, mmap_files_before_async);
@@ -1285,6 +1286,12 @@ TEST_P(ManifestGroupTranslatorTest, TestAsyncLoadParity) {
     const auto field_metas = test_data_->GetFieldMetas(0);
     for (size_t i = 0; i < sync_cells.size(); ++i) {
         EXPECT_EQ(sync_cells[i].first, async_cells[i].first);
+        if (use_mmap && storage::UsesDaxMmap()) {
+            EXPECT_GT(sync_cells[i].second->CellByteSize().dax_bytes, 0);
+            EXPECT_GT(async_cells[i].second->CellByteSize().dax_bytes, 0);
+            EXPECT_EQ(sync_cells[i].second->CellByteSize().file_bytes, 0);
+            EXPECT_EQ(async_cells[i].second->CellByteSize().file_bytes, 0);
+        }
         for (const auto& field_meta : field_metas) {
             const auto field_id = field_meta.first;
             auto sync_chunk = sync_cells[i].second->GetChunk(field_id);
@@ -1335,7 +1342,7 @@ TEST_P(ManifestGroupTranslatorTest, AsyncOverheadBoundsWholeWindows) {
             const auto& config = *meta->loading_overhead_config;
             ASSERT_TRUE(config.memory.has_value());
             EXPECT_EQ(config.memory->max_runtime_unit, memory_bound);
-            if (GetParam()) {
+            if (GetParam() && !storage::UsesDaxMmap()) {
                 ASSERT_TRUE(config.file.has_value());
                 EXPECT_EQ(config.file->max_runtime_unit, data_bound);
             }

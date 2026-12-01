@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <barrier>
 
 #include <gtest/gtest.h>
 #include <future>
@@ -31,6 +32,37 @@ TEST(MmapChunkManager, Register) {
     auto segment_descriptor = mcm->Register();
     ASSERT_TRUE(mcm->HasRegister(segment_descriptor));
     ASSERT_NO_THROW(mcm->UnRegister(segment_descriptor));
+}
+
+TEST(MmapChunkManager, NullDescriptorReturnsTypedError) {
+    auto manager =
+        milvus::storage::MmapManager::GetInstance().GetMmapChunkManager();
+    EXPECT_FALSE(manager->HasRegister(nullptr));
+    EXPECT_THROW(manager->Allocate(nullptr, 8), milvus::SegcoreError);
+    EXPECT_THROW(manager->UnRegister(nullptr), milvus::SegcoreError);
+}
+
+TEST(MmapChunkManager, UnregisterCannotBeUndoneByConcurrentAllocation) {
+    auto manager =
+        milvus::storage::MmapManager::GetInstance().GetMmapChunkManager();
+    for (int iteration = 0; iteration < 128; ++iteration) {
+        auto descriptor = manager->Register();
+        std::barrier start(2);
+        auto writer = std::async(std::launch::async, [&] {
+            start.arrive_and_wait();
+            try {
+                // UnRegister may invalidate the address before Allocate returns.
+                manager->Allocate(descriptor, 8);
+            } catch (const milvus::SegcoreError& error) {
+                EXPECT_EQ(error.get_error_code(), milvus::UnexpectedError);
+            }
+        });
+        start.arrive_and_wait();
+        manager->UnRegister(descriptor);
+        writer.get();
+        EXPECT_FALSE(manager->HasRegister(descriptor));
+        EXPECT_THROW(manager->Allocate(descriptor, 8), milvus::SegcoreError);
+    }
 }
 
 TEST(MmapChunkManager, AllocateKeepsTypedBuffersAligned) {

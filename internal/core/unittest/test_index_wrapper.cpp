@@ -17,6 +17,7 @@
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cstdint>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <string>
@@ -47,6 +48,7 @@
 #include "pb/index_cgo_msg.pb.h"
 #include "segcore/Collection.h"
 #include "storage/FileManager.h"
+#include "storage/MmapResourceUsage.h"
 #include "storage/Types.h"
 #include "storage/Util.h"
 #include "test_utils/Constants.h"
@@ -271,97 +273,116 @@ TEST_P(IndexWrapperTest, BuildAndQuery) {
 }
 
 TEST(VectorMemIndexTest, LoadMmapSlicedValidData) {
-    FileSliceSizeGuard slice_size_guard(64);
+    for (const int64_t slice_bytes : {int64_t{64}, int64_t{1024 * 1024}}) {
+        SCOPED_TRACE(slice_bytes);
+        FileSliceSizeGuard slice_size_guard(slice_bytes);
 
-    constexpr int64_t kRows = 600;
-    constexpr int64_t kDim = 4;
-    std::vector<float> data(kRows * kDim);
-    for (int64_t i = 0; i < kRows; ++i) {
-        for (int64_t d = 0; d < kDim; ++d) {
-            data[i * kDim + d] = static_cast<float>(i + d);
+        constexpr int64_t kRows = 600;
+        constexpr int64_t kDim = 4;
+        std::vector<float> data(kRows * kDim);
+        for (int64_t i = 0; i < kRows; ++i) {
+            for (int64_t d = 0; d < kDim; ++d) {
+                data[i * kDim + d] = static_cast<float>(i + d);
+            }
         }
-    }
 
-    Config config{{knowhere::meta::METRIC_TYPE, knowhere::metric::L2},
-                  {knowhere::meta::DIM, std::to_string(kDim)}};
+        Config config{{knowhere::meta::METRIC_TYPE, knowhere::metric::L2},
+                      {knowhere::meta::DIM, std::to_string(kDim)}};
 
-    auto storage_config = get_default_local_storage_config();
-    auto chunk_manager = storage::CreateChunkManager(storage_config);
-    auto fs = storage::InitArrowFileSystem(storage_config);
-    storage::FieldDataMeta field_data_meta{1, 2, 3, 100};
-    storage::IndexMeta index_meta{3, 100, 50150, 1};
-    storage::FileManagerContext file_manager_context(
-        field_data_meta, index_meta, chunk_manager, fs);
+        auto storage_config = get_default_local_storage_config();
+        auto chunk_manager = storage::CreateChunkManager(storage_config);
+        auto fs = storage::InitArrowFileSystem(storage_config);
+        storage::FieldDataMeta field_data_meta{1, 2, 3, 100};
+        storage::IndexMeta index_meta{3, 100, 50150, 1};
+        storage::FileManagerContext file_manager_context(
+            field_data_meta, index_meta, chunk_manager, fs);
 
-    index::VectorMemIndex<float> index(
-        DataType::NONE,
-        knowhere::IndexEnum::INDEX_FAISS_IDMAP,
-        knowhere::metric::L2,
-        knowhere::Version::GetCurrentVersion().VersionNumber(),
-        true,
-        file_manager_context);
+        index::VectorMemIndex<float> index(
+            DataType::NONE,
+            knowhere::IndexEnum::INDEX_FAISS_IDMAP,
+            knowhere::metric::L2,
+            knowhere::Version::GetCurrentVersion().VersionNumber(),
+            true,
+            file_manager_context);
 
-    std::unique_ptr<bool[]> valid_data(new bool[kRows]);
-    int64_t valid_count = 0;
-    for (int64_t i = 0; i < kRows; ++i) {
-        valid_data[i] = i % 3 != 0;
-        valid_count += valid_data[i] ? 1 : 0;
-    }
-
-    std::vector<float> compact_data;
-    compact_data.reserve(valid_count * kDim);
-    for (int64_t i = 0; i < kRows; ++i) {
-        if (!valid_data[i]) {
-            continue;
+        std::unique_ptr<bool[]> valid_data(new bool[kRows]);
+        int64_t valid_count = 0;
+        for (int64_t i = 0; i < kRows; ++i) {
+            valid_data[i] = i % 3 != 0;
+            valid_count += valid_data[i] ? 1 : 0;
         }
-        compact_data.insert(compact_data.end(),
-                            data.begin() + i * kDim,
-                            data.begin() + (i + 1) * kDim);
-    }
 
-    auto dataset = knowhere::GenDataSet(valid_count, kDim, compact_data.data());
-    dataset->SetIdMapData(
-        knowhere::IdMapData::FromValidData(valid_data.get(), kRows));
-    index.BuildWithDataset(dataset, config);
+        std::vector<float> compact_data;
+        compact_data.reserve(valid_count * kDim);
+        for (int64_t i = 0; i < kRows; ++i) {
+            if (!valid_data[i]) {
+                continue;
+            }
+            compact_data.insert(compact_data.end(),
+                                data.begin() + i * kDim,
+                                data.begin() + (i + 1) * kDim);
+        }
 
-    auto stats = index.Upload();
-    auto index_files = stats->GetIndexFiles();
-    auto has_file = [&](const std::string& target) {
-        return std::any_of(
-            index_files.begin(),
-            index_files.end(),
-            [&](const std::string& file) {
-                return boost::filesystem::path(file).filename().string() ==
-                       target;
-            });
-    };
-    ASSERT_TRUE(has_file(milvus::INDEX_FILE_SLICE_META));
-    ASSERT_TRUE(has_file("valid_data_1"));
+        auto dataset =
+            knowhere::GenDataSet(valid_count, kDim, compact_data.data());
+        dataset->SetIdMapData(
+            knowhere::IdMapData::FromValidData(valid_data.get(), kRows));
+        index.BuildWithDataset(dataset, config);
 
-    storage::FileManagerContext load_file_manager_context(
-        field_data_meta, index_meta, chunk_manager, fs);
-    load_file_manager_context.set_for_loading_index(true);
-    index::VectorMemIndex<float> loaded_index(
-        DataType::NONE,
-        knowhere::IndexEnum::INDEX_FAISS_IDMAP,
-        knowhere::metric::L2,
-        knowhere::Version::GetCurrentVersion().VersionNumber(),
-        true,
-        load_file_manager_context);
+        auto stats = index.Upload();
+        auto index_files = stats->GetIndexFiles();
+        auto has_file = [&](const std::string& target) {
+            return std::any_of(
+                index_files.begin(),
+                index_files.end(),
+                [&](const std::string& file) {
+                    return boost::filesystem::path(file).filename().string() ==
+                           target;
+                });
+        };
+        ASSERT_EQ(has_file(milvus::INDEX_FILE_SLICE_META), slice_bytes == 64);
+        ASSERT_EQ(has_file("valid_data_1"), slice_bytes == 64);
 
-    auto load_config = config;
-    load_config["index_files"] = index_files;
-    load_config[index::MMAP_FILE_PATH] =
-        TestLocalPath + "vector_sliced_valid_data_mmap";
-    load_config[milvus::LOAD_PRIORITY] =
-        milvus::proto::common::LoadPriority::HIGH;
+        storage::FileManagerContext load_file_manager_context(
+            field_data_meta, index_meta, chunk_manager, fs);
+        load_file_manager_context.set_for_loading_index(true);
+        index::VectorMemIndex<float> loaded_index(
+            DataType::NONE,
+            knowhere::IndexEnum::INDEX_FAISS_IDMAP,
+            knowhere::metric::L2,
+            knowhere::Version::GetCurrentVersion().VersionNumber(),
+            true,
+            load_file_manager_context);
 
-    loaded_index.Load(milvus::tracer::TraceContext{}, load_config);
+        auto load_config = config;
+        load_config["index_files"] = index_files;
+        const auto path =
+            storage::UsesDaxMmap()
+                ? std::string("/proc/milvus-fileless-nullable-vector")
+                : TestLocalPath + "vector_sliced_valid_data_mmap";
+        load_config[index::MMAP_FILE_PATH] = path;
+        load_config[milvus::LOAD_PRIORITY] =
+            milvus::proto::common::LoadPriority::HIGH;
 
-    ASSERT_EQ(loaded_index.Count(), valid_count);
-    ASSERT_EQ(loaded_index.GetIdMap().OutCount(), kRows);
-    EXPECT_EQ(loaded_index.GetValidCount(), valid_count);
-    for (int64_t i = 0; i < kRows; ++i) {
-        EXPECT_EQ(loaded_index.IsRowValid(i), valid_data[i]) << i;
+        loaded_index.Load(milvus::tracer::TraceContext{}, load_config);
+
+        ASSERT_EQ(loaded_index.Count(), valid_count);
+        ASSERT_EQ(loaded_index.GetIdMap().OutCount(), kRows);
+        EXPECT_EQ(loaded_index.GetValidCount(), valid_count);
+        for (int64_t i = 0; i < kRows; ++i) {
+            EXPECT_EQ(loaded_index.IsRowValid(i), valid_data[i]) << i;
+        }
+        SearchInfo search;
+        search.topk_ = 3;
+        search.metric_type_ = knowhere::metric::L2;
+        search.search_params_ = Config::object();
+        auto query = knowhere::GenDataSet(1, kDim, data.data() + kDim);
+        SearchResult result;
+        loaded_index.Query(query, search, nullptr, nullptr, result);
+        ASSERT_EQ(result.seg_offsets_.size(), 3);
+        EXPECT_EQ(result.seg_offsets_[0], 1);
+        EXPECT_FLOAT_EQ(result.distances_[0], 0.0f);
+        if (storage::UsesDaxMmap())
+            EXPECT_FALSE(std::filesystem::exists(path));
     }
 }

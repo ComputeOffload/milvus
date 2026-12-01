@@ -65,6 +65,7 @@
 #include "storage/RemoteOutputStream.h"
 #include "segcore/storagev2translator/StorageV2Config.h"
 #include "test_utils/AsyncLoadTestUtils.h"
+#include "test_utils/DaxTestUtils.h"
 
 using namespace milvus::storage;
 
@@ -389,6 +390,106 @@ ReadEntriesForTest(AsyncIndexEntryReader& reader,
     plan.entries = std::move(entries);
     co_await reader.ReadEntriesAsync(plan.entries, priority, token);
     co_return std::move(plan);
+}
+
+TEST_F(AsyncIndexEntryReaderTest, DaxDirectReadAndCrcShortReadReclaim) {
+    const auto path = kV3FilePath + "_dax_direct";
+    const auto data = GeneratePattern(kStreamSliceAlignment);
+    {
+        IndexEntryDirectStreamWriter writer(CreateOutputStream(path));
+        writer.WriteEntry("data", data.data(), data.size());
+        writer.Finish();
+    }
+    const auto original = ReadLocalFileBytes(GetRootPath() + "/" + path);
+    auto metadata = OpenAsyncReader(CreateInputStream(path));
+    const auto remote_offset =
+        std::get<PlainEntrySource>(metadata->Directory().At("data").source)
+            .remote_offset;
+    for (int mode : {0, 1, 2}) {
+        SCOPED_TRACE(mode);
+        milvus::test::DaxTestRegion region;
+        auto storage = std::make_shared<IndexMmapStorage>(region.allocator);
+        auto packed = original;
+        if (mode == 1)
+            packed[remote_offset] ^= 0x80;
+        milvus::test::ControlledDirectReadFile* direct = nullptr;
+        auto reader = milvus::test::OpenDirectIndexEntryReader(
+            std::move(packed), &direct);
+        direct->ResetCounters();
+        if (mode == 2)
+            direct->SetNextCompletion(arrow::Status::OK(), 127);
+        auto target = std::make_shared<IndexFileTarget>(
+            "/proc/milvus-dax-async/data", data.size(), false, storage);
+        auto load = [&] {
+            return folly::coro::blockingWait(ReadEntriesForTest(
+                *reader,
+                {{"data", FileEntryTarget{target, 0, data.size()}}},
+                milvus::proto::common::LoadPriority::HIGH));
+        };
+        if (mode == 0) {
+            auto plan = load();
+            ASSERT_TRUE(region.Contains(target->Data()));
+            EXPECT_EQ(memcmp(target->Data(), data.data(), data.size()), 0);
+            const auto calls = direct->DirectReadCalls();
+            ASSERT_EQ(calls.size(), 1);
+            EXPECT_EQ(calls[0].destination, target->Data());
+        } else {
+            try {
+                load();
+                FAIL() << "direct DAX read must reject CRC/short-read failures";
+            } catch (const milvus::SegcoreError& error) {
+                EXPECT_EQ(error.get_error_code(),
+                          mode == 1 ? milvus::ErrorCode::DataFormatBroken
+                                    : milvus::ErrorCode::FileReadFailed);
+            }
+        }
+        EXPECT_FALSE(std::filesystem::exists(target->path));
+        EXPECT_EQ(region.allocator->Usage().allocated, 0);
+        EXPECT_EQ(region.allocator->Usage().reserved, 0);
+    }
+}
+
+TEST_F(AsyncIndexEntryReaderTest,
+       DaxCancellationDrainsDestinationBeforeReclaim) {
+    const auto path = kV3FilePath + "_dax_cancel";
+    const auto data = GeneratePattern(kStreamSliceAlignment);
+    {
+        IndexEntryDirectStreamWriter writer(CreateOutputStream(path));
+        writer.WriteEntry("data", data.data(), data.size());
+        writer.Finish();
+    }
+    milvus::test::DaxTestRegion region;
+    auto storage = std::make_shared<IndexMmapStorage>(region.allocator);
+    milvus::test::ControlledDirectReadFile* direct = nullptr;
+    auto reader = milvus::test::OpenDirectIndexEntryReader(
+        ReadLocalFileBytes(GetRootPath() + "/" + path), &direct);
+    direct->SetAutoComplete(false);
+    folly::CancellationSource cancel;
+    auto target = std::make_shared<IndexFileTarget>(
+        "/proc/milvus-dax-async/cancel", data.size(), false, storage);
+    auto load = std::async(std::launch::async, [&] {
+        folly::coro::blockingWait(ReadEntriesForTest(
+            *reader,
+            {{"data", FileEntryTarget{target, 0, data.size()}}},
+            milvus::proto::common::LoadPriority::HIGH,
+            cancel.getToken()));
+    });
+    ASSERT_TRUE(direct->WaitForCallCount(1));
+    cancel.requestCancellation();
+    EXPECT_EQ(load.wait_for(std::chrono::milliseconds(20)),
+              std::future_status::timeout);
+    EXPECT_GT(region.allocator->Usage().allocated, 0);
+    direct->Complete(0);
+    ASSERT_EQ(load.wait_for(std::chrono::seconds(2)),
+              std::future_status::ready);
+    try {
+        load.get();
+        FAIL() << "cancellation expected";
+    } catch (const milvus::SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::FollyCancel);
+    }
+    EXPECT_EQ(region.allocator->Usage().allocated, 0);
+    EXPECT_EQ(region.allocator->Usage().reserved, 0);
 }
 
 TEST_F(AsyncIndexEntryReaderTest, InvalidFileSizeDoesNotRemoveExistingFile) {
@@ -1699,6 +1800,26 @@ TEST_F(AsyncIndexEntryReaderTest, EncryptedMaterializationUsesSharedExecutor) {
         EXPECT_EQ(*target, data);
         EXPECT_EQ(*other_target, other_data);
 
+        milvus::test::DaxTestRegion dax;
+        auto storage = std::make_shared<IndexMmapStorage>(dax.allocator);
+        {
+            auto destination = std::make_shared<IndexFileTarget>(
+                "/proc/milvus-dax-async/encrypted",
+                data.size(),
+                false,
+                storage);
+            auto dax_plan = folly::coro::blockingWait(
+                ReadEntriesForTest(
+                    *reader,
+                    {{"data", FileEntryTarget{destination, 0, data.size()}}},
+                    priority)
+                    .scheduleOn(milvus::storage::ResolveAsyncLoadExecutor(
+                        {}, priority)));
+            EXPECT_TRUE(dax.Contains(destination->Data()));
+            EXPECT_EQ(memcmp(destination->Data(), data.data(), data.size()), 0);
+            EXPECT_FALSE(std::filesystem::exists(destination->path));
+        }
+        EXPECT_EQ(dax.allocator->Usage().allocated, 0);
         for (const auto& read : input->ReadRanges()) {
             EXPECT_TRUE(read.thread_name.starts_with("MILVUS_ASYNC"))
                 << read.thread_name;

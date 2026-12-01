@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
+#include <iostream>
 #include <memory>
 #include <string>
 
@@ -112,7 +113,14 @@ main(int argc, char** argv) {
         TestLocalPath);
     milvus::storage::RemoteChunkManagerSingleton::GetInstance().Init(
         get_default_local_storage_config());
-    milvus::storage::MmapManager::GetInstance().Init(get_default_mmap_config());
+    auto mmap_config = get_default_mmap_config();
+    // Requires an exclusive scratch DAX device; tests write payloads.
+    if (const char* device = std::getenv("MILVUS_TEST_DAX_GLOBAL_DEVICE")) {
+        mmap_config.backend = "dax";
+        mmap_config.dax_path = device;
+        mmap_config.growing_enable_mmap = true;
+    }
+    milvus::storage::MmapManager::GetInstance().Init(mmap_config);
 
     CStorageConfig arrow_fs_config = {};
     arrow_fs_config.root_path = TestLocalPath.c_str();
@@ -136,5 +144,14 @@ main(int argc, char** argv) {
         std::chrono::milliseconds(0),
         std::chrono::milliseconds(-1));
 
-    return RUN_ALL_TESTS();
+    auto result = RUN_ALL_TESTS();
+    if (auto dax = milvus::storage::MmapManager::GetInstance().GetDaxAllocator()) {
+        const auto usage = dax->Usage();
+        std::cout << "DAX global allocator after tests: allocated="
+                  << usage.allocated << " reserved=" << usage.reserved << '\n';
+        if (usage.allocated != 0 || usage.reserved != 0) {
+            return EXIT_FAILURE;
+        }
+    }
+    return result;
 }

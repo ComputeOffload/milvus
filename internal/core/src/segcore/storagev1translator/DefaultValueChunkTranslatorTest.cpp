@@ -36,6 +36,7 @@
 #include "pb/schema.pb.h"
 #include "segcore/storagev1translator/ChunkTranslator.h"
 #include "segcore/storagev1translator/DefaultValueChunkTranslator.h"
+#include "storage/MmapResourceUsage.h"
 #include "test_utils/Constants.h"
 
 using namespace milvus;
@@ -117,7 +118,7 @@ TEST_P(DefaultValueChunkTranslatorTest, TestInt64WithDefaultValue) {
     // Test estimated_byte_size_of_cell
     auto [usage, peak_usage] = translator->estimated_byte_size_of_cell(0);
     if (use_mmap) {
-        EXPECT_GT(usage.file_bytes, 0);
+        EXPECT_GT(storage::UsesDaxMmap() ? usage.dax_bytes : usage.file_bytes, 0);
     } else {
         EXPECT_GT(usage.memory_bytes, 0);
     }
@@ -130,6 +131,11 @@ TEST_P(DefaultValueChunkTranslatorTest, TestInt64WithDefaultValue) {
     auto& [cid, chunk] = cells[0];
     EXPECT_EQ(cid, 0);
     ASSERT_NE(chunk, nullptr);
+    if (use_mmap && storage::UsesDaxMmap()) {
+        EXPECT_GT(chunk->CellByteSize().dax_bytes, 0);
+        EXPECT_EQ(chunk->CellByteSize().file_bytes, 0);
+        EXPECT_EQ(chunk->CellByteSize().memory_bytes, 0);
+    }
 
     // Verify the chunk contains default values
     auto fixed_chunk = static_cast<FixedWidthChunk*>(chunk.get());
@@ -598,7 +604,7 @@ TEST_P(DefaultValueChunkTranslatorTest, TestEstimatedByteSizeMultipleCells) {
             auto [usage, peak_usage] =
                 translator->estimated_byte_size_of_cell(i);
             if (use_mmap) {
-                EXPECT_GT(usage.file_bytes, 0);
+                EXPECT_GT(storage::UsesDaxMmap() ? usage.dax_bytes : usage.file_bytes, 0);
             } else {
                 EXPECT_GT(usage.memory_bytes, 0);
             }
@@ -1056,6 +1062,48 @@ TEST_P(DefaultValueChunkTranslatorTest, TestFixedWidthMultipleCellsWithTail) {
     }
 
     EXPECT_EQ(total_rows, row_count);
+}
+
+TEST_P(DefaultValueChunkTranslatorTest, EmptyNullableVectorsHaveNoCells) {
+    std::vector<FieldMeta> fields;
+    for (auto type : {DataType::VECTOR_FLOAT,
+                      DataType::VECTOR_FLOAT16,
+                      DataType::VECTOR_BFLOAT16,
+                      DataType::VECTOR_INT8,
+                      DataType::VECTOR_BINARY,
+                      DataType::VECTOR_SPARSE_U32_F32}) {
+        fields.emplace_back(FieldName("vector"),
+                            FieldId(1300),
+                            type,
+                            8,
+                            std::nullopt,
+                            true,
+                            std::nullopt);
+    }
+    fields.emplace_back(FieldName("vector_array"),
+                        FieldId(1300),
+                        DataType::VECTOR_ARRAY,
+                        DataType::VECTOR_FLOAT,
+                        8,
+                        std::nullopt,
+                        true,
+                        false);
+    for (const auto& field : fields) {
+        FieldDataInfo info(1300, 0, getMmapDirPath());
+        auto translator = MakeDefaultValueChunkTranslatorForTest(
+            segment_id_, field, info, GetParam(), false);
+        EXPECT_EQ(translator->num_cells(), 0);
+        EXPECT_TRUE(translator->get_cells(nullptr, {}).empty());
+    }
+}
+
+TEST_P(DefaultValueChunkTranslatorTest, NegativeRowCountReturnsTypedError) {
+    FieldMeta field(
+        FieldName("value"), FieldId(1300), DataType::INT64, true, std::nullopt);
+    FieldDataInfo info(1300, -1, getMmapDirPath());
+    EXPECT_THROW(MakeDefaultValueChunkTranslatorForTest(
+                     segment_id_, field, info, GetParam(), false),
+                 SegcoreError);
 }
 
 // Test nullable VECTOR_FLOAT with all-null default values

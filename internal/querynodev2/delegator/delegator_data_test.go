@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
@@ -349,6 +350,19 @@ func (s *DelegatorDataSuite) TestProcessInsert() {
 			},
 		}
 	}
+
+	s.Run("publication_failure_does_not_register_growing", func() {
+		fault := merr.SegcoreError(2036, "test growing registration denied")
+		patch := mockey.Mock(initcore.AcquireMmapPublication).To(func() (func(), error) {
+			return nil, fault
+		}).Build()
+		defer patch.UnPatch()
+		s.Panics(func() {
+			s.delegator.ProcessInsert(map[int64]*InsertData{777: validInsertData()})
+		})
+		s.Nil(s.manager.Segment.GetGrowing(777))
+		s.False(s.delegator.distribution.GrowingSegmentExists(777))
+	})
 
 	s.Run("normal_insert", func() {
 		s.delegator.ProcessInsert(map[int64]*InsertData{

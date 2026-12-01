@@ -318,6 +318,64 @@ func (suite *SegmentLoaderSuite) TearDownTest() {
 	suite.chunkManager.RemoveWithPrefix(ctx, suite.rootPath)
 }
 
+func (suite *SegmentLoaderSuite) TestPublicationFailureReclaimsLoadedSegment() {
+	ctx := context.Background()
+	binlogs, statsLogs, err := mock_segcore.SaveBinLog(ctx, suite.collectionID,
+		suite.partitionID, suite.segmentID, 4, suite.schema, suite.chunkManager)
+	suite.Require().NoError(err)
+	info := &querypb.SegmentLoadInfo{
+		SegmentID: suite.segmentID, PartitionID: suite.partitionID,
+		CollectionID: suite.collectionID, BinlogPaths: binlogs, Statslogs: statsLogs,
+		NumOfRows: 4, InsertChannel: fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", suite.collectionID),
+	}
+	fault := merr.SegcoreError(2036, "test publication denied after load")
+	var admissions atomic.Int64
+	patch := mockey.Mock(initcore.AcquireMmapPublication).To(func() (func(), error) {
+		admissions.Inc()
+		return nil, fault
+	}).Build()
+	defer patch.UnPatch()
+	loaded, err := suite.loader.Load(ctx, suite.collectionID, SegmentTypeSealed, 0, info)
+	suite.Require().Error(err)
+	suite.EqualValues(2036, merr.Code(err))
+	suite.Empty(loaded)
+	suite.EqualValues(1, admissions.Load())
+	suite.Nil(suite.manager.Segment.GetSealed(suite.segmentID))
+	suite.Zero(suite.manager.Segment.GetLogicalResource().MemorySize)
+	suite.Zero(suite.manager.Segment.GetLogicalResource().DaxSize)
+	patch.UnPatch()
+	loaded, err = suite.loader.Load(ctx, suite.collectionID, SegmentTypeSealed, 0, info)
+	suite.Require().NoError(err)
+	suite.Len(loaded, 1)
+}
+
+func (suite *SegmentLoaderSuite) TestL0PublicationFailure() {
+	ctx := context.Background()
+	info := &querypb.SegmentLoadInfo{
+		SegmentID: suite.segmentID, PartitionID: suite.partitionID,
+		CollectionID: suite.collectionID, Level: datapb.SegmentLevel_L0,
+		InsertChannel: fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", suite.collectionID),
+	}
+	fault := merr.SegcoreError(2036, "test L0 publication denied")
+	var admissions atomic.Int64
+	patch := mockey.Mock(initcore.AcquireMmapPublication).To(func() (func(), error) {
+		admissions.Inc()
+		return nil, fault
+	}).Build()
+	defer patch.UnPatch()
+	loaded, err := suite.loader.Load(ctx, suite.collectionID, SegmentTypeSealed, 0, info)
+	suite.Require().Error(err)
+	suite.EqualValues(2036, merr.Code(err))
+	suite.EqualValues(1, admissions.Load())
+	suite.Empty(loaded)
+	suite.Nil(suite.manager.Segment.GetSealed(suite.segmentID))
+	patch.UnPatch()
+	loaded, err = suite.loader.Load(ctx, suite.collectionID, SegmentTypeSealed, 0, info)
+	suite.Require().NoError(err)
+	suite.Require().Len(loaded, 1)
+	loaded[0].Release(ctx)
+}
+
 func (suite *SegmentLoaderSuite) TestLoad() {
 	ctx := context.Background()
 

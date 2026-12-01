@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,6 +30,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"gopkg.in/yaml.v3"
@@ -47,9 +49,44 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+func TestQueryNodeInitPreservesFailure(t *testing.T) {
+	paramtable.Init()
+	node := NewQueryNode(context.Background(), nil)
+	t.Cleanup(node.cancel)
+	want := merr.WrapErrServiceNotReadyMsg("injected initialization failure")
+	var calls atomic.Int32
+	entered, release := make(chan struct{}), make(chan struct{})
+	patch := mockey.Mock((*QueryNode).initSession).To(func(*QueryNode) error {
+		calls.Add(1)
+		close(entered)
+		<-release
+		return want
+	}).Build()
+	defer patch.UnPatch()
+	results := make([]error, 32)
+	var wg sync.WaitGroup
+	for i := range results {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			results[i] = node.Init()
+		}(i)
+	}
+	<-entered
+	close(release)
+	wg.Wait()
+	for _, got := range results {
+		require.Same(t, want, got)
+	}
+	require.Same(t, want, node.Init())
+	require.EqualValues(t, 1, calls.Load())
+	require.NotEqual(t, commonpb.StateCode_Healthy, node.lifetime.GetState())
+}
 
 type QueryNodeSuite struct {
 	suite.Suite

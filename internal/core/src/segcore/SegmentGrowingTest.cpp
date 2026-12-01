@@ -2049,7 +2049,14 @@ TEST(Growing, ResourceEstimationAfterInsert) {
     int64_t expected_min_size = N * dim * sizeof(float) +
                                 N * sizeof(Timestamp) + N * sizeof(int64_t) +
                                 N * sizeof(int64_t);
-    EXPECT_GE(resource.memory_bytes, expected_min_size);
+    if (storage::MmapManager::GetInstance().GetDaxAllocator() &&
+        storage::MmapManager::GetInstance().GetMmapConfig().GetEnableGrowingMmap()) {
+        EXPECT_GT(resource.dax_bytes, 0);
+        EXPECT_EQ(resource.file_bytes, 0);
+        EXPECT_GE(resource.memory_bytes + resource.dax_bytes, expected_min_size);
+    } else {
+        EXPECT_GE(resource.memory_bytes, expected_min_size);
+    }
 }
 
 TEST(Growing, ResourceIncrementsWithMoreInserts) {
@@ -2280,6 +2287,11 @@ TEST(Growing, NullableVectorInsertBuildsMonotonicOffsetMapping) {
 // SearchOnGrowing returns, reference releasable from another thread) lives in
 // SearchOnSealedIndexBitsetLifetimeTest.cpp.
 TEST(Growing, ChunkReclamationKeepsSharedStorageAlive) {
+    if (storage::MmapManager::GetInstance()
+            .GetMmapConfig()
+            .GetEnableGrowingMmap()) {
+        GTEST_SKIP() << "Growing mmap disables interim indexes in IndexingRecord";
+    }
     auto schema = std::make_shared<Schema>();
     constexpr int64_t dim = 8;
     auto vec = schema->AddDebugField(
@@ -2526,7 +2538,14 @@ TEST(Growing, MultipleFieldsResourceEstimation) {
     int64_t min_expected = N * dim * sizeof(float) + N * sizeof(int64_t) +
                            N * sizeof(float) + N * sizeof(double) +
                            N * sizeof(Timestamp);
-    EXPECT_GE(resource.memory_bytes, min_expected);
+    if (storage::MmapManager::GetInstance().GetDaxAllocator() &&
+        storage::MmapManager::GetInstance().GetMmapConfig().GetEnableGrowingMmap()) {
+        EXPECT_GT(resource.dax_bytes, 0);
+        EXPECT_EQ(resource.file_bytes, 0);
+        EXPECT_GE(resource.memory_bytes + resource.dax_bytes, min_expected);
+    } else {
+        EXPECT_GE(resource.memory_bytes, min_expected);
+    }
 }
 
 // Regression for PR #50951 review (round Dd91dab7a02): fill_empty_field()

@@ -267,3 +267,54 @@ func TestEstimateIndexLoadResourceReturnsErrorWithoutIndexType(t *testing.T) {
 	require.Error(t, err)
 	require.Zero(t, usage)
 }
+
+func TestMinHashEstimateUsesEffectiveLoadDefaults(t *testing.T) {
+	params := paramtable.Get()
+	const key = "knowhere.MINHASH_LSH.load.mh_lsh_code_in_mem"
+	require.NoError(t, params.Save(key, "false"))
+	defer params.Reset(key)
+	field := &schemapb.FieldSchema{FieldID: 100, DataType: schemapb.DataType_BinaryVector,
+		TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "2048"}}}
+	segment := &querypb.SegmentLoadInfo{NumOfRows: 128}
+	index := &querypb.FieldIndexInfo{FieldID: 100, IndexSize: 1048576, NumRows: 128,
+		IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "MINHASH_LSH"},
+			{Key: common.MetricTypeKey, Value: "MHJACCARD"}}}
+	usage, err := EstimateIndexLoadResource(context.Background(), field, segment, index)
+	require.NoError(t, err)
+	require.True(t, usage.HasInternalMmap)
+	index.IndexParams = append(index.IndexParams, &commonpb.KeyValuePair{Key: "mh_lsh_code_in_mem", Value: "true"})
+	usage, err = EstimateIndexLoadResource(context.Background(), field, segment, index)
+	require.NoError(t, err)
+	require.False(t, usage.HasInternalMmap)
+}
+
+func TestMmapIDEstimateOnlyIncludesDiskLoadedVectors(t *testing.T) {
+	paramtable.Init()
+	for _, test := range []struct {
+		indexType string
+		dataType  schemapb.DataType
+	}{
+		{"HNSW", schemapb.DataType_FloatVector},
+		{"INVERTED", schemapb.DataType_Int64},
+	} {
+		t.Run(test.indexType, func(t *testing.T) {
+			field := &schemapb.FieldSchema{FieldID: 100, DataType: test.dataType, Nullable: true,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "16"}}}
+			index := &querypb.FieldIndexInfo{FieldID: 100, IndexSize: 1048576, NumRows: 256,
+				IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: test.indexType},
+					{Key: common.MetricTypeKey, Value: "L2"}, {Key: common.MmapEnabledKey, Value: "false"},
+					{Key: "enable_mmap_i2o_map", Value: "true"}, {Key: "enable_mmap_o2i_map", Value: "true"}},
+				IndexFilePaths: []string{"/unused/index"}}
+			info := &querypb.SegmentLoadInfo{NumOfRows: 256, IndexInfos: []*querypb.FieldIndexInfo{index}}
+			usage, err := EstimateIndexLoadResource(context.Background(), field, info, index)
+			require.NoError(t, err)
+			require.Zero(t, usage.MmapIDBytes)
+			final, err := EstimateSegmentFinalResource(context.Background(),
+				&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{field}}, info,
+				SegmentFinalEstimateOptions{DaxMmap: true}, nil)
+			require.NoError(t, err)
+			require.Equal(t, usage.FinalDiskBytes, final.DiskBytes)
+			require.Zero(t, final.DaxBytes)
+		})
+	}
+}

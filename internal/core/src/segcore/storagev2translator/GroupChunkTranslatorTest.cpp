@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "storage/MmapResourceUsage.h"
 #include <arrow/api.h>
 #include <arrow/record_batch.h>
 #include <parquet/properties.h>
@@ -167,7 +168,7 @@ TEST_P(GroupChunkTranslatorTest, TestWithMmap) {
     EXPECT_GE(
         *translator->meta()->loading_overhead_config->memory->max_runtime_unit,
         FieldDataLoadBatchTargetBytes());
-    if (use_mmap) {
+    if (use_mmap && !storage::UsesDaxMmap()) {
         ASSERT_TRUE(
             translator->meta()->loading_overhead_config->file.has_value());
         EXPECT_EQ(translator->meta()->loading_overhead_config->file->group,
@@ -221,7 +222,7 @@ TEST_P(GroupChunkTranslatorTest, TestWithMmap) {
         }
         auto usage = translator->estimated_byte_size_of_cell(i).first;
         if (use_mmap) {
-            EXPECT_EQ(usage.file_bytes, expected_size);
+            EXPECT_EQ(usage, storage::MmapPayloadUsage(expected_size));
         } else {
             EXPECT_EQ(usage.memory_bytes, expected_size);
         }
@@ -234,6 +235,13 @@ TEST_P(GroupChunkTranslatorTest, TestWithMmap) {
     }
     auto cells = translator->get_cells(nullptr, cids);
     EXPECT_EQ(cells.size(), cids.size());
+    if (use_mmap && storage::UsesDaxMmap()) {
+        for (const auto& [cid, cell] : cells) {
+            EXPECT_GT(cell->CellByteSize().dax_bytes, 0);
+            EXPECT_EQ(cell->CellByteSize().memory_bytes, 0);
+            EXPECT_EQ(cell->CellByteSize().file_bytes, 0);
+        }
+    }
 
     // Test DataByteSize from meta
     auto meta = static_cast<GroupCTMeta*>(translator->meta());
@@ -250,7 +258,6 @@ TEST_P(GroupChunkTranslatorTest, TestWithMmap) {
     EXPECT_EQ(meta->chunk_memory_size_.size(), num_cells);
     EXPECT_EQ(expected_total_size, chunked_column_group->memory_size());
 
-    // Verify mmap files are created (file names include a generation suffix)
     if (use_mmap) {
         size_t mmap_file_count = 0;
         for (const auto& entry :
@@ -260,7 +267,7 @@ TEST_P(GroupChunkTranslatorTest, TestWithMmap) {
                 mmap_file_count++;
             }
         }
-        EXPECT_EQ(mmap_file_count, num_cells);
+        EXPECT_EQ(mmap_file_count, storage::UsesDaxMmap() ? 0 : num_cells);
         std::filesystem::remove_all(temp_dir);
     }
 }
@@ -446,7 +453,7 @@ TEST_P(GroupChunkTranslatorTest, TestMultipleFiles) {
         }
 
         if (use_mmap) {
-            EXPECT_EQ(usage.file_bytes, expected_size);
+            EXPECT_EQ(usage, storage::MmapPayloadUsage(expected_size));
         } else {
             EXPECT_EQ(usage.memory_bytes, expected_size);
         }
