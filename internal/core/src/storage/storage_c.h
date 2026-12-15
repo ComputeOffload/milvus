@@ -40,6 +40,9 @@ InitS3CrtQueueSizes(uint32_t crt_queue_sizes);
 CStatus
 InitMmapManager(CMmapConfig c_mmap_config);
 
+CStatus
+InitDaxMmap(const char* device_path);
+
 void
 CleanRemoteChunkManagerSingleton();
 

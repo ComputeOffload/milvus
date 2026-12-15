@@ -101,6 +101,15 @@ func (m *LoadManifest) Indexes() ([]ManifestIndexInfo, error) {
 	return m.indexes, m.indexErr
 }
 
+// ColumnGroupEntries projects the already-open revision without another read.
+// The returned descriptors own their Go data; the native manifest stays borrowed.
+func (m *LoadManifest) ColumnGroupEntries() ([]ColumnGroupEntry, error) {
+	if m == nil || m.native == nil {
+		return nil, nil
+	}
+	return columnGroupEntriesFromC(&m.native.column_groups)
+}
+
 func (m *LoadManifest) DeltaPaths() []string {
 	return m.deltaPaths
 }
